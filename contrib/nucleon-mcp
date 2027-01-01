@@ -985,8 +985,9 @@ def normalize_prompt_text(text: str) -> str:
 
 
 def hash_prompt_text(text: str) -> str:
-    norm = normalize_prompt_text(text)
-    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
+    """Fingerprint the open dialog. Screen around it can blink or scroll without changing it."""
+    dialog = extract_active_dialog(text)[2] if prompt_start_is_visible(text) else ""
+    return hashlib.sha256(normalize_prompt_text(dialog or text).encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
 SOLID_RULE_RE = re.compile(r"^[─━═┌╭]{6,}")

@@ -1174,6 +1174,13 @@ class BossModeTests(unittest.TestCase):
         for stays in ("rm -rf ~/work", "op read op://x/y", "stripe charges create"):
             self.assertEqual(respond("menu", guard.replace("gh variable set RUNNER --body small", stays), impact=fine), (False, False, True), stays)
 
+    def test_prompt_hash_ignores_the_blinking_dot_but_not_the_command(self):
+        prompt = f"⏺ Running\n\n{'─' * 62}\n Bash command\n  ls\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
+        digest = self.mcp.hash_prompt_text(prompt)
+        self.assertEqual(self.mcp.hash_prompt_text(prompt.replace("⏺", " ")), digest)
+        self.assertNotEqual(self.mcp.hash_prompt_text(prompt.replace("  ls", "  rm x")), digest)
+        self.assertNotEqual(self.mcp.hash_prompt_text(prompt.replace("❯ 1", "  1").replace("  2", "❯ 2")), digest)
+
     def test_claiming_a_role_the_user_gave_keeps_it_as_theirs(self):
         live = {p: self._agent(p, "idle") for p in ("w1:p1", "w1:p2")}
         with tempfile.TemporaryDirectory() as tmp, \
