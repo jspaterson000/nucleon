@@ -411,6 +411,19 @@ impl BossLedgerCache {
     ) -> Option<String> {
         let now = unix_now();
         let mut previous_boss = None;
+        // The tab's other agents are now directed by this pane, so they show as steered.
+        let steered_panes: Vec<String> = snapshot
+            .map(|snapshot| {
+                snapshot
+                    .agents
+                    .iter()
+                    .filter(|agent| {
+                        agent.tab_id == tab_id && agent.pane_id != pane_id && agent.agent.is_some()
+                    })
+                    .map(|agent| agent.pane_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let _ = self.mutate_ledger(|ledger| {
             if let Some(existing) = ledger.boss_by_tab.get(tab_id) {
                 if existing.pane_id != pane_id && !existing.pane_id.is_empty() {
@@ -422,7 +435,7 @@ impl BossLedgerCache {
                 BossEntry {
                     pane_id: pane_id.to_owned(),
                     set_by: "menu".to_owned(),
-                    steered_panes: Vec::new(),
+                    steered_panes,
                     updated_at: now,
                 },
             );
@@ -822,7 +835,89 @@ impl ClientShellState {
         self.boss_ledger.tick(now, snapshot)
     }
 
-    /// Pure post-blit role tag renderer: writes `◎ boss`, `└ worker`, `⇄ steered`
+    /// True when the focused tab has a role to show and its top panes have no border for it.
+    pub(super) fn role_bar_needed(&self, snapshot: &ClientShellSnapshot) -> bool {
+        if self.boss_ledger.is_empty() {
+            return false;
+        }
+        let Some(tab_id) = snapshot.focused_tab_id.as_deref() else {
+            return false;
+        };
+        let mut pane_count = 0usize;
+        let mut has_role = false;
+        for pane in snapshot.panes.iter().filter(|pane| pane.tab_id == tab_id) {
+            pane_count += 1;
+            has_role |= self.boss_ledger.badge_for(&pane.pane_id).is_some();
+        }
+        has_role
+            && !(self.config.pane_outer_borders
+                && self.config.pane_borders.shows_borders(pane_count > 1))
+    }
+
+    /// Update the role row. Returns true when the server needs the new pane size.
+    pub(crate) fn tick_role_bar(&mut self) -> bool {
+        self.role_bar = self
+            .snapshot
+            .as_deref()
+            .is_some_and(|snapshot| self.role_bar_needed(snapshot));
+        let changed = self.role_bar != self.role_bar_synced;
+        self.role_bar_synced = self.role_bar;
+        changed
+    }
+
+    /// Write each top pane's role tag in the reserved row, lined up with that pane's text.
+    pub(super) fn render_role_bar(&self, frame: &mut FrameData, bar: Rect) {
+        if bar.is_empty() || bar.y >= frame.height {
+            return;
+        }
+        let palette = &self.config.palette;
+        let row_offset = usize::from(bar.y) * usize::from(frame.width);
+        for hit in &self.hits.panes {
+            if hit.popup || hit.rect.y != bar.bottom() || hit.inner_rect.y > hit.rect.y {
+                continue;
+            }
+            // Carry the divider between side-by-side panes up through the row.
+            if hit.inner_rect.x > hit.rect.x {
+                let from = row_offset + usize::from(frame.width) + usize::from(hit.rect.x);
+                if let Some(divider) = frame.cells.get(from).cloned() {
+                    frame.cells[row_offset + usize::from(hit.rect.x)] = divider;
+                }
+            }
+            let Some(badge) = self.boss_ledger.badge_for(&hit.pane_id) else {
+                continue;
+            };
+            let (role, compact, role_fg, role_mod) = badge_role_parts(badge.kind, palette);
+            let state = badge_state_parts(badge.state, palette);
+            let Some((lead, state, _)) =
+                pick_tag_layout(role, compact, state, hit.inner_rect.width)
+            else {
+                continue;
+            };
+            let mut x = hit.inner_rect.x.saturating_add(1);
+            write_border_span(
+                frame,
+                row_offset,
+                &mut x,
+                lead,
+                color_to_u32(role_fg),
+                modifier_to_u16(role_mod),
+            );
+            if let Some((text, fg, modifier)) = state {
+                let dot = color_to_u32(palette.overlay0);
+                write_border_span(frame, row_offset, &mut x, " · ", dot, 0);
+                write_border_span(
+                    frame,
+                    row_offset,
+                    &mut x,
+                    text,
+                    color_to_u32(fg),
+                    modifier_to_u16(modifier),
+                );
+            }
+        }
+    }
+
+    /// Pure post-blit role tag renderer: writes `◎ orchestrator`, `└ worker`, `⇄ steered`
     /// (plus short state like `· needs you`) right-aligned on each pane's top
     /// border row (`hit.rect.y`) strictly above `hit.inner_rect.y`, leaving any
     /// left-aligned pane title and top-right corner intact.
@@ -940,7 +1035,7 @@ fn badge_role_parts(
     palette: &Palette,
 ) -> (&'static str, &'static str, Color, Modifier) {
     match kind {
-        PaneRoleKind::Boss => ("◎ boss", "◎", palette.accent, Modifier::BOLD),
+        PaneRoleKind::Boss => ("◎ orchestrator", "◎", palette.accent, Modifier::BOLD),
         PaneRoleKind::Worker => ("└ worker", "└", palette.subtext0, Modifier::empty()),
         PaneRoleKind::Steered => ("⇄ steered", "⇄", palette.blue, Modifier::empty()),
     }
@@ -1265,7 +1360,7 @@ mod tests {
         shell.render_pane_role_tags(&mut frame, &mut occ);
         let top = row_string(&frame, 0);
         assert!(top.contains(" claude "), "title overwritten: {top}");
-        assert!(top.contains(" ◎ boss "), "boss tag missing: {top}");
+        assert!(top.contains(" ◎ orchestrator "), "boss tag missing: {top}");
         assert!(top.contains(" codex "), "worker title overwritten: {top}");
         assert!(
             top.contains(" └ worker · needs you "),
@@ -1283,9 +1378,133 @@ mod tests {
         )];
         shell.render_pane_role_tags(&mut borderless, &mut occ);
         assert!(
-            !row_string(&borderless, 0).contains("◎ boss"),
+            !row_string(&borderless, 0).contains("◎ orchestrator"),
             "must never draw over borderless pane row 0"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn borderless_panes_get_a_role_row_only_while_the_tab_has_roles() {
+        let dir = std::env::temp_dir().join(format!("nucleon-role-row-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut config = crate::config::Config::default();
+        config.ui.pane_outer_borders = false;
+        config.ui.hide_tab_bar_when_single_tab = true;
+        let mut shell = ClientShellState::new(ClientShellConfig::from_config(&config));
+        shell.boss_ledger = BossLedgerCache::with_dir(dir.clone());
+        let snap = test_snapshot(&[
+            ("w1:p1", "t1", "claude", AgentStatus::Idle),
+            ("w1:p2", "t1", "agy", AgentStatus::Idle),
+        ]);
+        shell.snapshot = Some(Box::new(snap.clone()));
+        let full = shell.surface_size(120, 30).rows;
+        assert!(!shell.tick_role_bar());
+
+        let live: HashSet<String> = ["w1:p1", "w1:p2"].into_iter().map(str::to_owned).collect();
+        shell
+            .boss_ledger
+            .set_boss_from_split_steer("t1", "w1:p1", "w1:p2", &live, Some(&snap))
+            .unwrap();
+        assert!(shell.tick_role_bar(), "a new role must resize the panes");
+        assert!(
+            !shell.tick_role_bar(),
+            "an unchanged row must not resize again"
+        );
+        assert_eq!(shell.surface_size(120, 30).rows, full - 1);
+
+        let mut frame = make_border_frame(84, 6, Rect::new(0, 5, 84, 1), None);
+        frame.cells[84 + 42].symbol = "│".into();
+        shell.hits.panes = vec![
+            make_hit("w1:p1", Rect::new(0, 1, 42, 5), Rect::new(0, 1, 42, 5)),
+            make_hit("w1:p2", Rect::new(42, 1, 42, 5), Rect::new(43, 1, 41, 5)),
+        ];
+        shell.render_role_bar(&mut frame, Rect::new(0, 0, 84, 1));
+        let row = row_string(&frame, 0);
+        assert!(row.starts_with(" ◎ orchestrator "), "{row}");
+        assert!(row.contains("│ ⇄ steered"), "{row}");
+        assert!(!row_string(&frame, 1).contains("orchestrator"));
+
+        // Outer borders already have a row for the tag.
+        shell.config.pane_outer_borders = true;
+        assert!(shell.tick_role_bar());
+        assert_eq!(shell.surface_size(120, 30).rows, full);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pane_menu_makes_swaps_and_clears_the_orchestrator() {
+        use super::super::state::{ClientContextMenuAction as Action, PaneOrchestratorMenu};
+        let dir = std::env::temp_dir().join(format!("nucleon-role-menu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut shell = ClientShellState::new(ClientShellConfig::from_config(
+            &crate::config::Config::default(),
+        ));
+        shell.boss_ledger = BossLedgerCache::with_dir(dir.clone());
+        shell.snapshot = Some(Box::new(test_snapshot(&[
+            ("w1:p1", "t1", "claude", AgentStatus::Idle),
+            ("w1:p2", "t1", "agy", AgentStatus::Idle),
+            ("w1:p3", "t1", "deepseek", AgentStatus::Idle),
+        ])));
+        let mut pick = |shell: &mut ClientShellState, pane: &str, label: &str, action: Action| {
+            shell.open_pane_context_menu(pane.to_owned(), 1, 1);
+            let Some(super::super::state::ClientShellOverlay::ContextMenu(menu)) = &shell.overlay
+            else {
+                panic!("pane menu did not open");
+            };
+            let index = menu
+                .items()
+                .iter()
+                .position(|item| item.action == action)
+                .unwrap_or_else(|| panic!("{label} missing"));
+            assert_eq!(menu.items()[index].label, label);
+            shell.activate_context_menu_item(index, &mut Default::default());
+        };
+        let kind = |shell: &ClientShellState, pane: &str| {
+            shell.boss_ledger.badge_for(pane).map(|badge| badge.kind)
+        };
+
+        pick(
+            &mut shell,
+            "w1:p1",
+            "Make orchestrator",
+            Action::PaneSetOrchestrator,
+        );
+        assert_eq!(kind(&shell, "w1:p1"), Some(PaneRoleKind::Boss));
+        assert_eq!(kind(&shell, "w1:p2"), Some(PaneRoleKind::Steered));
+        pick(
+            &mut shell,
+            "w1:p1",
+            "Swap orchestrator",
+            Action::PaneSwapOrchestrator,
+        );
+        assert_eq!(kind(&shell, "w1:p2"), Some(PaneRoleKind::Boss));
+        assert_eq!(kind(&shell, "w1:p1"), Some(PaneRoleKind::Steered));
+        pick(
+            &mut shell,
+            "w1:p1",
+            "Swap orchestrator to here",
+            Action::PaneSetOrchestrator,
+        );
+        assert_eq!(kind(&shell, "w1:p1"), Some(PaneRoleKind::Boss));
+        pick(
+            &mut shell,
+            "w1:p1",
+            "Clear orchestrator",
+            Action::PaneClearOrchestrator,
+        );
+        assert_eq!(kind(&shell, "w1:p1"), None);
+        assert_eq!(kind(&shell, "w1:p2"), None);
+
+        // DeepSeek may be directed but never offered the role.
+        shell.open_pane_context_menu("w1:p3".to_owned(), 1, 1);
+        assert!(matches!(
+            &shell.overlay,
+            Some(super::super::state::ClientShellOverlay::ContextMenu(menu))
+                if matches!(&menu.target, super::super::state::ClientContextMenuTarget::Pane {
+                    orchestrator: PaneOrchestratorMenu::Hidden, ..
+                })
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 

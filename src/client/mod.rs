@@ -2338,6 +2338,10 @@ async fn run_client_loop(
                             | shell.tick_usage(now)
                             | shell.tick_quick_ask()
                             | shell.tick_boss_ledger(now);
+                        if shell.tick_role_bar() {
+                            outcome.resize = true;
+                            outcome.repaint = true;
+                        }
                         let frame = outcome
                             .repaint
                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))

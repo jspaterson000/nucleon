@@ -127,6 +127,8 @@ impl ClientShellConfig {
             mobile_width_threshold: config.ui.mobile_width_threshold,
             tab_bar_position: config.ui.tab_bar_position,
             hide_tab_bar_when_single_tab: config.ui.hide_tab_bar_when_single_tab,
+            pane_borders: config.ui.pane_borders,
+            pane_outer_borders: config.ui.pane_outer_borders,
             spaces: config.ui.sidebar.spaces.clone(),
             agents: config.ui.sidebar.agents.clone(),
             agent_panel_sort: config.ui.agent_panel_sort,
@@ -354,6 +356,8 @@ impl ClientShellConfig {
                 self.mobile_width_threshold = ui.mobile_width_threshold;
                 self.tab_bar_position = ui.tab_bar_position;
                 self.hide_tab_bar_when_single_tab = ui.hide_tab_bar_when_single_tab;
+                self.pane_borders = ui.pane_borders;
+                self.pane_outer_borders = ui.pane_outer_borders;
                 self.spaces = ui.sidebar.spaces.clone();
                 self.agents = ui.sidebar.agents.clone();
                 self.agent_panel_sort = ui.agent_panel_sort;
@@ -395,6 +399,7 @@ impl ClientShellConfig {
         sidebar_collapsed: bool,
         tab_count: usize,
         sidebar_width: u16,
+        role_bar: bool,
     ) -> ClientShellLayout {
         if cols <= self.mobile_width_threshold {
             let header_height = rows.min(2);
@@ -402,6 +407,7 @@ impl ClientShellConfig {
                 sidebar: Rect::default(),
                 tab_bar: Rect::default(),
                 mobile_header: Rect::new(0, 0, cols, header_height),
+                role_bar: Rect::default(),
                 pane_surface: Rect::new(0, header_height, cols, rows.saturating_sub(header_height)),
             };
         }
@@ -450,10 +456,26 @@ impl ClientShellConfig {
             ),
         };
 
+        // Borderless panes have no row of their own for a role tag, so give tags one.
+        let role_height = u16::from(role_bar && pane_surface.height > 3);
+        let role_bar = Rect::new(
+            pane_surface.x,
+            pane_surface.y,
+            pane_surface.width,
+            role_height,
+        );
+        let pane_surface = Rect::new(
+            pane_surface.x,
+            pane_surface.y.saturating_add(role_height),
+            pane_surface.width,
+            pane_surface.height.saturating_sub(role_height),
+        );
+
         ClientShellLayout {
             sidebar: Rect::new(0, 0, sidebar_width, rows),
             tab_bar,
             mobile_header: Rect::default(),
+            role_bar,
             pane_surface,
         }
     }
@@ -472,7 +494,7 @@ impl ClientShellConfig {
             .unwrap_or(self.sidebar_width)
             .clamp(min_width, max_width);
         let surface = self
-            .layout(cols, rows, sidebar_collapsed, 0, sidebar_width)
+            .layout(cols, rows, sidebar_collapsed, 0, sidebar_width, false)
             .pane_surface;
         ClientSurfaceSize {
             cols: surface.width.max(1),

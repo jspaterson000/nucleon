@@ -54,9 +54,29 @@ impl ClientContextMenuOverlay {
                 source_pane_id,
                 has_manual_label,
                 right_click_passthrough,
+                orchestrator,
                 ..
             } => {
-                let mut items = vec![item("Rename pane", Action::RenamePane)];
+                let mut items = Vec::new();
+                match orchestrator {
+                    PaneOrchestratorMenu::Hidden => {}
+                    PaneOrchestratorMenu::Make => {
+                        items.push(item("Make orchestrator", Action::PaneSetOrchestrator));
+                    }
+                    PaneOrchestratorMenu::TakeOver => {
+                        items.push(item(
+                            "Swap orchestrator to here",
+                            Action::PaneSetOrchestrator,
+                        ));
+                    }
+                    PaneOrchestratorMenu::Current { swap_to } => {
+                        if swap_to.is_some() {
+                            items.push(item("Swap orchestrator", Action::PaneSwapOrchestrator));
+                        }
+                        items.push(item("Clear orchestrator", Action::PaneClearOrchestrator));
+                    }
+                }
+                items.push(item("Rename pane", Action::RenamePane));
                 if *has_manual_label {
                     items.push(item("Clear pane name", Action::ClearPaneName));
                 }
@@ -110,13 +130,13 @@ impl ClientContextMenuOverlay {
                 items.push(item("Split & steer with harness…", Action::AgentSplitSteer));
                 items.push(item("Spawn worker…", Action::AgentSpawnWorker));
                 if *is_boss {
-                    items.push(item("Clear boss role", Action::AgentClearOrchestrator));
+                    items.push(item("Clear orchestrator", Action::AgentClearOrchestrator));
                 } else if *can_be_boss {
                     items.push(item(
                         if *another_tab_boss {
-                            "Move boss here"
+                            "Swap orchestrator to here"
                         } else {
-                            "Set as boss"
+                            "Make orchestrator"
                         },
                         Action::AgentSetOrchestrator,
                     ));
@@ -800,7 +820,101 @@ impl ClientShellState {
         }
     }
 
+    fn pane_orchestrator_menu(&mut self, pane_id: &str) -> PaneOrchestratorMenu {
+        // Roles are kept on this machine, so they only apply to its own panes.
+        if self.active_endpoint_id != ClientEndpointId::Local {
+            return PaneOrchestratorMenu::Hidden;
+        }
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return PaneOrchestratorMenu::Hidden;
+        };
+        self.boss_ledger.sync_with_snapshot(snapshot);
+        let can_direct = |agent: &&crate::protocol::ClientShellAgent| {
+            agent.agent.is_some() && !super::boss_ledger::is_restricted_agent(agent)
+        };
+        let Some(agent) = snapshot
+            .agents
+            .iter()
+            .filter(can_direct)
+            .find(|agent| agent.pane_id == pane_id)
+        else {
+            return PaneOrchestratorMenu::Hidden;
+        };
+        match self.boss_ledger.live_boss_for_tab(&agent.tab_id) {
+            None => PaneOrchestratorMenu::Make,
+            Some(current) if current != pane_id => PaneOrchestratorMenu::TakeOver,
+            Some(_) => PaneOrchestratorMenu::Current {
+                swap_to: snapshot
+                    .agents
+                    .iter()
+                    .filter(can_direct)
+                    .find(|other| other.tab_id == agent.tab_id && other.pane_id != pane_id)
+                    .map(|other| other.pane_id.clone()),
+            },
+        }
+    }
+
+    /// Give `pane_id` its tab's orchestrator role. The previous holder becomes steered.
+    fn assign_orchestrator(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        tab_id: &str,
+        pane_id: &str,
+        outcome: &mut ClientShellInput,
+    ) {
+        let previous = {
+            let snapshot = self.snapshot.as_deref();
+            self.boss_ledger.set_boss_by_user(tab_id, pane_id, snapshot)
+        };
+        if let Some(previous) = previous {
+            self.toggle_orchestrator_role(endpoint_id, &previous, false, outcome);
+        }
+        self.toggle_orchestrator_role(endpoint_id, pane_id, true, outcome);
+    }
+
+    fn activate_pane_orchestrator_action(
+        &mut self,
+        pane_id: String,
+        action: ClientContextMenuAction,
+        outcome: &mut ClientShellInput,
+    ) {
+        let endpoint_id = self.active_endpoint_id.clone();
+        let menu = self.pane_orchestrator_menu(&pane_id);
+        let Some(tab_id) = self.snapshot.as_deref().and_then(|snapshot| {
+            snapshot
+                .panes
+                .iter()
+                .find(|pane| pane.pane_id == pane_id)
+                .map(|pane| pane.tab_id.clone())
+        }) else {
+            return;
+        };
+        match (action, menu) {
+            (
+                ClientContextMenuAction::PaneSetOrchestrator,
+                PaneOrchestratorMenu::Make | PaneOrchestratorMenu::TakeOver,
+            ) => self.assign_orchestrator(&endpoint_id, &tab_id, &pane_id, outcome),
+            (
+                ClientContextMenuAction::PaneSwapOrchestrator,
+                PaneOrchestratorMenu::Current {
+                    swap_to: Some(other),
+                },
+            ) => self.assign_orchestrator(&endpoint_id, &tab_id, &other, outcome),
+            (
+                ClientContextMenuAction::PaneClearOrchestrator,
+                PaneOrchestratorMenu::Current { .. },
+            ) => {
+                let snapshot = self.snapshot.as_deref();
+                self.boss_ledger.clear_boss(&tab_id, &pane_id, snapshot);
+                self.toggle_orchestrator_role(&endpoint_id, &pane_id, false, outcome);
+            }
+            _ => {}
+        }
+        outcome.repaint = true;
+    }
+
     pub(super) fn open_pane_context_menu(&mut self, pane_id: String, x: u16, y: u16) {
+        let orchestrator = self.pane_orchestrator_menu(&pane_id);
         let Some(snapshot) = self.snapshot.as_deref() else {
             return;
         };
@@ -818,6 +932,7 @@ impl ClientShellState {
                 source_pane_id,
                 has_manual_label: pane.label.is_some(),
                 right_click_passthrough: pane.right_click_passthrough,
+                orchestrator,
             },
             x,
             y,
@@ -1079,20 +1194,13 @@ impl ClientShellState {
             ClientContextMenuAction::AgentSetOrchestrator => {
                 if let Some(agent) = self.find_endpoint_agent(&endpoint_id, &pane_id) {
                     if super::boss_ledger::is_restricted_agent(agent) {
-                        self.set_endpoint_error("DeepSeek and NEAR sessions cannot be boss");
+                        self.set_endpoint_error(
+                            "DeepSeek and NEAR sessions cannot be the orchestrator",
+                        );
                         return;
                     }
                 }
-                let prev_boss = {
-                    let snap = self.snapshot.as_deref();
-                    self.boss_ledger.set_boss_by_user(&tab_id, &pane_id, snap)
-                };
-                if let Some(old_boss) = prev_boss {
-                    if old_boss != pane_id {
-                        self.toggle_orchestrator_role(&endpoint_id, &old_boss, false, outcome);
-                    }
-                }
-                self.toggle_orchestrator_role(&endpoint_id, &pane_id, true, outcome);
+                self.assign_orchestrator(&endpoint_id, &tab_id, &pane_id, outcome);
             }
             ClientContextMenuAction::AgentClearOrchestrator => {
                 {
@@ -1292,6 +1400,11 @@ impl ClientShellState {
         };
 
         match action {
+            ClientContextMenuAction::PaneSetOrchestrator
+            | ClientContextMenuAction::PaneSwapOrchestrator
+            | ClientContextMenuAction::PaneClearOrchestrator => {
+                self.activate_pane_orchestrator_action(pane_id, action, outcome);
+            }
             ClientContextMenuAction::RenamePane => {
                 let label = self.snapshot.as_deref().and_then(|snapshot| {
                     snapshot

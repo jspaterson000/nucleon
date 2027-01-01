@@ -424,6 +424,7 @@ impl ClientShellState {
         blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
         restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
         let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
+        self.render_role_bar(&mut frame, layout.role_bar);
         self.render_pane_role_tags(&mut frame, &mut occlusion);
         let has_selection = self
             .selection

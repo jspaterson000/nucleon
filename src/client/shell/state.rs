@@ -22,6 +22,8 @@ pub(crate) struct ClientShellConfig {
     pub(super) mobile_width_threshold: u16,
     pub(super) tab_bar_position: TabBarPositionConfig,
     pub(super) hide_tab_bar_when_single_tab: bool,
+    pub(super) pane_borders: crate::config::PaneBordersConfig,
+    pub(super) pane_outer_borders: bool,
     pub(super) spaces: SpacesSidebarConfig,
     pub(super) agents: crate::config::AgentsSidebarConfig,
     pub(super) agent_panel_sort: crate::config::AgentPanelSortConfig,
@@ -59,7 +61,22 @@ pub(super) struct ClientShellLayout {
     pub sidebar: Rect,
     pub tab_bar: Rect,
     pub mobile_header: Rect,
+    pub role_bar: Rect,
     pub pane_surface: Rect,
+}
+
+/// What the pane menu offers for the tab's orchestrator role.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum PaneOrchestratorMenu {
+    /// Not an agent, or an agent that may not direct others.
+    #[default]
+    Hidden,
+    /// The tab has no orchestrator yet.
+    Make,
+    /// Another pane holds the role.
+    TakeOver,
+    /// This pane holds the role. `swap_to` is the pane it can hand the role to.
+    Current { swap_to: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,6 +579,9 @@ pub(super) enum ClientContextMenuAction {
     AgentSpawnWorker,
     AgentSetOrchestrator,
     AgentClearOrchestrator,
+    PaneSetOrchestrator,
+    PaneSwapOrchestrator,
+    PaneClearOrchestrator,
     AgentStopGoal,
     AgentMoveNow,
     AgentMoveNext,
@@ -622,6 +642,7 @@ pub(super) enum ClientContextMenuTarget {
         source_pane_id: Option<String>,
         has_manual_label: bool,
         right_click_passthrough: bool,
+        orchestrator: PaneOrchestratorMenu,
     },
     Agent {
         endpoint_id: ClientEndpointId,
@@ -962,6 +983,10 @@ pub(crate) struct ClientShellState {
     pub(super) usage: super::usage::Usage,
     pub(super) triage: super::triage::TriageState,
     pub(super) boss_ledger: super::boss_ledger::BossLedgerCache,
+    /// Whether the focused tab reserves a row above its panes for role tags.
+    pub(super) role_bar: bool,
+    /// The `role_bar` value the server was last sized for.
+    pub(super) role_bar_synced: bool,
     pub(super) machine_diagnostics: super::machine_diagnostics::MachineDiagnostics,
     pub(super) config: ClientShellConfig,
     pub(super) snapshot: Option<Box<ClientShellSnapshot>>,
@@ -1159,6 +1184,8 @@ impl ClientShellState {
             usage: super::usage::Usage::from_env(),
             triage: super::triage::TriageState::load(),
             boss_ledger: super::boss_ledger::BossLedgerCache::new(),
+            role_bar: false,
+            role_bar_synced: false,
             machine_diagnostics: Default::default(),
             config,
             snapshot: None,
@@ -1362,6 +1389,7 @@ impl ClientShellState {
             self.sidebar_collapsed,
             self.focused_tab_count(),
             self.sidebar_width,
+            self.role_bar,
         )
     }
 
@@ -1464,6 +1492,7 @@ impl ClientShellState {
             self.pending_pane_surface = None;
         }
         self.active_snapshot_generation = generation;
+        self.role_bar = self.role_bar_needed(&snapshot);
         self.graphics.set_scope(&graphics_scope);
         let command_bindings_changed = self.snapshot.as_ref().is_none_or(|current| {
             current.commands.len() != snapshot.commands.len()

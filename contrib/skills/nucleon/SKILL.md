@@ -2,13 +2,13 @@
 name: nucleon
 description: >-
   Inspect, coordinate with, and steer sibling panes and multi-harness workers inside
-  Nucleon (Antigravity, Codex, OpenCode/DeepSeek, Claude Code), including Boss Mode
+  Nucleon (Antigravity, Codex, OpenCode/DeepSeek, Claude Code), including Orchestrator Mode (boss mode)
   permission approvals and run-to-end goals. Use whenever another pane is open beside
   you, when asked to check/review/steer a sibling session, or when orchestrating
   parallel workers across harnesses.
 ---
 
-# Nucleon Multi-Harness & Boss Mode Coordination
+# Nucleon Multi-Harness & Orchestrator Mode Coordination
 
 When running inside a Nucleon terminal pane (`$HERDR_PANE_ID`), you can inspect,
 coordinate with, and direct sibling panes and spawned workers across harnesses
@@ -37,10 +37,10 @@ coordinate with, and direct sibling panes and spawned workers across harnesses
 | `orch_report_result` | (Worker) Record structured summary, close goal, and wake the boss pane. |
 | `orch_close_worker` | Close a finished worker pane recorded as owned by your pane. |
 
-## 2. Boss Mode Authority & Permission Approvals
+## 2. Orchestrator Mode (also called boss mode) Authority & Permission Approvals
 
 - **One boss per tab**: roles live in the private ledger (`~/.local/state/nucleon/orch/ledger.json`), checked against the live server. Pane tokens are display-only.
-- **No guessing**: a plain split has no boss until set via the sidebar menu, split picker ("steer" mode), or `orch_claim_boss` when the user asks you to direct the other pane. Only the user's sidebar menu can move an existing live boss. DeepSeek and NEAR can never be boss.
+- **No guessing**: a plain split has no boss until set via the pane or sidebar right-click menu (Make / Swap / Clear orchestrator), split picker ("steer" mode), or `orch_claim_boss` when the user asks you to direct the other pane. Only the user's menu can move an existing live boss. DeepSeek and NEAR can never be boss.
 - **Two-step approvals (boss only, on by default; off-switch `[session] boss_approve_prompts = false`)**:
   1. Call `read_blocker(pane_id)` to inspect the prompt text and obtain `prompt_hash`.
   2. Call `respond_to_blocker(pane_id, prompt_hash, choice, reason)` with `choice` in `approve_once`, `deny`, `answer`, or `escalate_to_user`. Never offer always-allow, trust-all, or mode changes.
