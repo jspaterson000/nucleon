@@ -114,15 +114,20 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          path: assets
+          # Not `assets`: the checkout already has a folder with that name.
+          path: release-assets
           merge-multiple: true
       - name: Publish the build and its manifest
         run: |
           set -euo pipefail
           TAG="build-$BUILD_ID"
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          STATE="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          if [ "$STATE" = false ]; then
             echo "$TAG is already published"
             exit 0
+          elif [ "$STATE" = true ]; then
+            # A failed run left a partial draft. Replace it.
+            gh release delete "$TAG" --yes
           fi
           gh release download --pattern nucleon.json --output previous.json || \
             gh release download --pattern nucleonic.json --output previous.json || true
@@ -135,11 +140,11 @@ jobs:
           python3 scripts/nucleon_release.py \
             --build-id "$BUILD_ID" --commit "$GITHUB_SHA" \
             --built-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --notes-file notes.md --asset-dir assets --previous previous.json \
+            --notes-file notes.md --asset-dir release-assets --previous previous.json \
             --download-base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" \
-            --output assets/nucleon.json
+            --output release-assets/nucleon.json
           # Also publish legacy nucleonic.json alias so existing nucleonic installs self-upgrade seamlessly.
-          cp assets/nucleon.json assets/nucleonic.json
-          cp contrib/install.sh assets/install.sh
-          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Nucleon $BUILD_ID" --notes-file notes.md assets/*
+          cp release-assets/nucleon.json release-assets/nucleonic.json
+          cp contrib/install.sh release-assets/install.sh
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Nucleon $BUILD_ID" --notes-file notes.md release-assets/*
           gh release edit "$TAG" --draft=false --latest
