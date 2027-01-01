@@ -40,6 +40,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import difflib
 import fcntl
 import hashlib
 import json
@@ -1434,12 +1435,71 @@ def resolve_option_number(answer: str, options: list[dict[str, Any]]) -> tuple[b
     )
 
 
-def read_blocker_prompt_text(pane_id: str) -> tuple[bool, str, dict[str, Any]]:
+def pending_claude_commands(agent: dict[str, Any]) -> list[str]:
+    """Shell commands in this pane's own Claude session that are still waiting to run."""
+    session = agent.get("agent_session") if isinstance(agent.get("agent_session"), dict) else {}
+    session_id = str(session.get("value") or "")
+    if agent.get("agent") != "claude" or not re.fullmatch(r"[0-9a-fA-F-]{8,64}", session_id):
+        return []
+    waiting: dict[str, str] = {}
+    for path in pathlib.Path.home().glob(f".claude*/projects/*/{session_id}.jsonl"):
+        try:
+            with path.open("rb") as fh:
+                fh.seek(max(0, path.stat().st_size - 2 * 1024 * 1024))
+                lines = fh.read().decode("utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if "tool_use" not in line and "tool_result" not in line:
+                continue
+            try:
+                content = (json.loads(line).get("message") or {}).get("content")
+            except (ValueError, AttributeError):
+                continue
+            for item in content if isinstance(content, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "tool_use" and isinstance((item.get("input") or {}).get("command"), str):
+                    waiting[str(item.get("id"))] = item["input"]["command"]
+                elif item.get("type") == "tool_result":
+                    waiting.pop(str(item.get("tool_use_id")), None)
+    return list(waiting.values())
+
+
+def complete_tall_prompt(screen: str, commands: list[str]) -> str:
+    """Put back the top of a command that is taller than the screen.
+
+    The record is used only if it is the one waiting command that matches what the screen shows.
+    A user's hook may have rewritten parts of it, so the result holds the whole record and the
+    whole screen, and both are checked. With no single match the prompt stays unapprovable.
+    """
+    lines = screen.splitlines()
+    end = next((i for i, line in enumerate(lines) if re.match(r"^\s*╌{6,}\s*$", line)), None)
+    if end is None:
+        return screen
+    squash = lambda text: re.sub(r"\s+", "", text)
+    shown = squash("".join(re.sub(r"^\s*│ ?", "", line) for line in lines[:end]))
+    if len(shown) < 40:
+        return screen
+
+    def covered(command: str) -> float:
+        blocks = difflib.SequenceMatcher(None, squash(command), shown, autojunk=False).get_matching_blocks()
+        return sum(block.size for block in blocks if block.size >= 8) / len(shown)
+
+    matches = [command for command in commands if covered(command) >= 0.85]
+    if len(matches) != 1:
+        return screen
+    return "\n".join(["─" * 62, " Bash command", *(f"  {line}" for line in matches[0].splitlines()), *lines])
+
+
+def read_blocker_prompt_text(pane_id: str, agent: dict[str, Any] | None = None) -> tuple[bool, str, dict[str, Any]]:
     """Read the detection screen buffer (falls back to recent) for exact blocker text."""
     ok, text, raw = read_pane_text(pane_id, source="detection", lines=60)
-    if ok and text.strip():
-        return True, text, raw
-    return read_pane_text(pane_id, source="recent", lines=40)
+    if not ok or not text.strip():
+        ok, text, raw = read_pane_text(pane_id, source="recent", lines=40)
+    if ok and not prompt_start_is_visible(text):
+        text = complete_tall_prompt(text, pending_claude_commands(agent or {}))
+    return ok, text, raw
 
 
 def ensure_boss_watcher() -> None:
@@ -1819,7 +1879,7 @@ def tool_read_blocker(args: dict[str, Any]) -> dict[str, Any]:
             "status": status,
         }
 
-    ok, prompt_text, raw = read_blocker_prompt_text(pane_id)
+    ok, prompt_text, raw = read_blocker_prompt_text(pane_id, target_agent)
     if not ok or not prompt_text.strip():
         return {"ok": False, "error": f"failed to read blocked prompt text for pane '{pane_id}'", "detail": raw}
 
@@ -1932,7 +1992,7 @@ def tool_respond_to_blocker(args: dict[str, Any]) -> dict[str, Any]:
             "status": status,
         }
 
-    ok, prompt_text, raw = read_blocker_prompt_text(pane_id)
+    ok, prompt_text, raw = read_blocker_prompt_text(pane_id, target_agent)
     if not ok or not prompt_text.strip():
         return {"ok": False, "error": f"REFUSED: could not re-read blocker prompt for '{pane_id}'", "detail": raw}
 

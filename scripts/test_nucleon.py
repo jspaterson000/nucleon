@@ -1174,6 +1174,27 @@ class BossModeTests(unittest.TestCase):
         for stays in ("rm -rf ~/work", "op read op://x/y", "stripe charges create"):
             self.assertEqual(respond("menu", guard.replace("gh variable set RUNNER --body small", stays), impact=fine), (False, False, True), stays)
 
+    def test_tall_command_is_completed_only_from_a_matching_record(self):
+        command = "rm -rf ~/work\n" + "\n".join(f"echo step number {n} of the long command" for n in range(6))
+        box = "╌" * 62
+        screen = "\n".join(
+            [" │ echo step number 4 of the", " │  long command", " │ echo step number 5 of the long command", box,
+             " Do you want to proceed?", " ❯ 1. Yes", "   2. No", " ↑ 5 more lines", " Esc to cancel"])
+        full = self.mcp.complete_tall_prompt(screen, ["ls", command])
+        self.assertEqual(self.mcp.find_reserved_prompt_matches(full), ["irreversible_delete_overwrite"])
+        safe = self.mcp.complete_tall_prompt(screen, [command.replace("rm -rf ~/work", "cargo test")])
+        self.assertEqual(self.mcp.find_reserved_prompt_matches(safe), [])
+        self.assertEqual(self.mcp.resolve_approve_once_keys(safe)[0], ["Enter"])
+        # A hook may rewrite the command. Anything dangerous in either version still counts.
+        hooked = screen.replace("step number 5 of", "step number 5 then run -- of")
+        self.assertEqual(self.mcp.find_reserved_prompt_matches(self.mcp.complete_tall_prompt(hooked, [command.replace("rm -rf ~/work", "ls")])), [])
+        added = screen.replace(" │ echo step number 5", " │ git push origin main\n │ echo step number 5")
+        self.assertIn("production_release_publish", self.mcp.find_reserved_prompt_matches(
+            self.mcp.complete_tall_prompt(added, [command.replace("rm -rf ~/work", "ls")])))
+        for commands in ([], ["ls"], [command, "echo other\n" + command]):
+            got = self.mcp.complete_tall_prompt(screen, commands)
+            self.assertEqual(self.mcp.find_reserved_prompt_matches(got), ["prompt_not_fully_visible"])
+
     def test_prompt_hash_ignores_the_blinking_dot_but_not_the_command(self):
         prompt = f"⏺ Running\n\n{'─' * 62}\n Bash command\n  ls\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
         digest = self.mcp.hash_prompt_text(prompt)
