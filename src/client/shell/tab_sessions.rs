@@ -4,8 +4,8 @@
 //!
 //! The lead is the tab's first pane (lowest pane number). Its triage key holds
 //! the session's name, lane and manual order, so the row does not jump when
-//! another pane starts or stops work. The row shows the most urgent member's
-//! state. Only the agent-first sidebar merges (`on`); the upstream sidebar and
+//! another pane starts or stops work. The row shows a waiting member's state first, then
+//! running work, and is done only when every member has stopped. Only the agent-first sidebar merges (`on`); the upstream sidebar and
 //! a custom agent view list panes one by one, as before.
 use crate::protocol::{ClientShellAgent, ClientShellSnapshot};
 

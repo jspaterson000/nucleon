@@ -149,6 +149,17 @@ impl RowState {
         }
     }
 
+    /// Which pane speaks for a split session (lower wins): one that needs you, then
+    /// running work, and only then finished panes.
+    fn session_rank(self) -> u8 {
+        match self.status {
+            AgentStatus::Blocked => 0,
+            AgentStatus::Working if self.background => 2,
+            AgentStatus::Working => 1,
+            _ => self.group().saturating_add(3),
+        }
+    }
+
     pub(super) fn sort_status(self) -> AgentStatus {
         if self.hold_done_rank {
             AgentStatus::Done
@@ -627,7 +638,8 @@ impl TriageState {
         }
     }
 
-    /// The most urgent state among a session's panes; the first pane wins a tie.
+    /// One state for a session's panes; the first pane wins a tie. A session is
+    /// done or seen only once every pane has stopped, so running work wins over those.
     pub(super) fn session_state(
         &self,
         endpoint_id: &ClientEndpointId,
@@ -636,7 +648,7 @@ impl TriageState {
         members
             .iter()
             .map(|agent| self.row_state(endpoint_id, agent))
-            .min_by_key(|state| state.group())
+            .min_by_key(|state| state.session_rank())
     }
 
     /// Effective display lane: any agent that needs attention (`Blocked`)

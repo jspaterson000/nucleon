@@ -91,6 +91,9 @@ pub enum AppEvent {
     },
     /// The current Codex input screen is visible during managed startup.
     CodexPromptObserved { pane_id: PaneId, ready: bool },
+    /// The detector saw the pane's agent start or stop having only background
+    /// work left. Presentation detail of `Working`; never changes the state.
+    BackgroundWorkObserved { pane_id: PaneId, active: bool },
     /// Fallback detector state changed in a pane.
     StateChanged {
         pane_id: PaneId,

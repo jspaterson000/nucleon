@@ -1376,6 +1376,11 @@ def sync_once(
 
 _BOSS_WAKE_SEEN: dict[str, tuple[int, str]] = {}
 _BOSS_WOKEN_EVENTS: set[tuple[str, int, str]] = set()
+# Blocked panes: (state_change_seq, first seen, times the boss was told).
+_BLOCKED_SEEN: dict[str, tuple[int, float, int]] = {}
+BUSY_BOSS_GRACE_SECONDS = 10.0
+BLOCKED_REMIND_SECONDS = 180.0
+BLOCKED_MAX_WAKES = 3
 _BOSS_LEDGER_CACHE: tuple[tuple[int, int] | None, dict[str, Any]] = (None, {})
 
 
@@ -1647,31 +1652,41 @@ def _wake_idle_bosses(agents: list[dict[str, Any]], live_pane_ids: set[str] | No
         boss_rec = by_id[boss_id]
         if _is_restricted_agent(boss_rec):
             continue
-        if str(boss_rec.get("agent_status") or "").lower() not in ("idle", "done"):
-            continue
-
+        boss_status = str(boss_rec.get("agent_status") or "").lower()
         g_rec = goals.get(pid) if isinstance(goals.get(pid), dict) else {}
         g_state = str(g_rec.get("state") or "").lower()
 
-        # Clear prior blocked dedupe key once the pane leaves `blocked` so a later
-        # second permission prompt wakes the boss again cleanly.
         if status != "blocked":
-            _BOSS_WOKEN_EVENTS.difference_update(
-                {k for k in _BOSS_WOKEN_EVENTS if k[0] == pid and k[2] == "blocked"}
-            )
+            _BLOCKED_SEEN.pop(pid, None)
 
-        # Blocked worker/sibling MUST wake idle/done boss even on first observation (once per block).
+        # A blocked pane wakes its boss even when the boss is working: timers and background
+        # tasks count as working, and both Claude and Antigravity queue a message mid-turn.
         if status == "blocked" and g_state not in ("needs_user", "paused"):
-            ev_key = (pid, seq, "blocked")
-            if ev_key not in _BOSS_WOKEN_EVENTS:
-                nudge = (
-                    f"[Nucleon worker {pid} · blocked] Waiting on a prompt. "
-                    f"Call read_blocker('{pid}') to inspect and approve_once/deny/answer if safe, "
-                    f"or escalate_to_user if reserved."
-                )
-                if _send_boss_wake(boss_id, nudge):
-                    _BOSS_WOKEN_EVENTS.add(ev_key)
-                    woken.append((boss_id, nudge))
+            now = time.monotonic()
+            seen = _BLOCKED_SEEN.get(pid)
+            if seen is None or seen[0] != seq:
+                seen = _BLOCKED_SEEN[pid] = (seq, now, 0)
+            due = seen[1] + (
+                BLOCKED_REMIND_SECONDS * seen[2]
+                if seen[2] or boss_status in ("idle", "done")
+                else BUSY_BOSS_GRACE_SECONDS
+            )
+            if boss_status == "blocked" or seen[2] >= BLOCKED_MAX_WAKES or now < due:
+                continue
+            tool = Path(__file__).resolve().parent / "nucleon-mcp"
+            nudge = (
+                f"[Nucleon worker {pid} · blocked] Waiting on a prompt. "
+                f"Call read_blocker('{pid}') to inspect and approve_once/deny/answer if safe, "
+                f"or escalate_to_user if reserved. If you do not have those tools, run: "
+                f"{tool} --call read_blocker '{{\"pane_id\":\"{pid}\"}}' and then "
+                f"{tool} --call respond_to_blocker '{{\"pane_id\":\"{pid}\",\"prompt_hash\":\"<hash>\","
+                f"\"choice\":\"approve_once\",\"reason\":\"<why it is safe>\"}}'"
+            )
+            if _send_boss_wake(boss_id, nudge):
+                _BLOCKED_SEEN[pid] = (seq, seen[1], seen[2] + 1)
+                woken.append((boss_id, nudge))
+            continue
+        if boss_status not in ("idle", "done"):
             continue
 
         # Goal paused / needs_user / done not yet reported to boss wakes idle boss once.

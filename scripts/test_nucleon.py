@@ -6,6 +6,7 @@ import pty
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1125,6 +1126,66 @@ class BossModeTests(unittest.TestCase):
         described = dialog.replace("  /Users/someone/work", "  Clean").replace(" packages/web/dist", "")
         self.assertEqual(self.mcp.find_reserved_prompt_matches(described), [])
 
+    def test_guard_that_needs_the_users_sign_off_is_reserved(self):
+        box = "╌" * 62
+        prompt = (
+            f"⏺ Earlier text\n\n{'─' * 62}\n Bash command\n  Point checks at the new runner\n\n{box}\n"
+            " │ cd /repo; git add -A && git commit -q -m \"chore\"\n │ gh variable set RUNNER --body big\n"
+            f"{box}\n\n │ Hook PreToolUse:Bash requires confirmation for this command:\n"
+            " │ CI GUARD (express founder\n │ sign-off required; targets: low):\n │ mutates a runner variable\n\n"
+            " settings.json to update hooks\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
+        )
+        self.assertIn("gh variable set", self.mcp.extract_active_dialog(prompt)[0])
+        self.assertEqual(self.mcp.find_reserved_prompt_matches(prompt), ["user_sign_off_required"])
+        plain = prompt.replace("(express founder\n │ sign-off required; targets: low)", "note")
+        self.assertEqual(self.mcp.find_reserved_prompt_matches(plain), [])
+        # Only the end of a tall prompt is on screen: the command itself is unseen.
+        cut = prompt[prompt.index(" │ gh variable"):].replace("(express founder\n │ sign-off required; targets: low)", "note")
+        self.assertEqual(self.mcp.find_reserved_prompt_matches(cut), ["prompt_not_fully_visible"])
+
+    def test_orchestrator_signs_off_for_the_user_only_when_impact_is_clear(self):
+        guard = (
+            f"{'─' * 62}\n Bash command\n  gh variable set RUNNER --body small\n\n"
+            " GUARD: express founder sign-off required\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
+        )
+        live = {"w1:p1": self._agent("w1:p1", "working"), "w1:p2": self._agent("w1:p2", "blocked")}
+        fine = {"security": "none", "cost": "lower", "customers": "none"}
+
+        def respond(set_by, prompt, **extra):
+            with tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.dict(os.environ, {"NUCLEON_ORCH_DIR": tmp, "HERDR_PANE_ID": "w1:p1"}), \
+                 mock.patch.object(self.mcp, "get_pane_catalog", return_value=(live, live)), \
+                 mock.patch.object(self.mcp, "is_boss_approve_enabled", return_value=True), \
+                 mock.patch.object(self.mcp, "read_pane_text", return_value=(True, prompt, {})), \
+                 mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}) as run:
+                Path(tmp, "ledger.json").write_text(json.dumps({"version": 1, "goals": {}, "owned_workers": {}, "boss_by_tab": {
+                    "t1": {"pane_id": "w1:p1", "set_by": set_by, "steered_panes": ["w1:p2"]}}}))
+                res = self.mcp.tool_respond_to_blocker({
+                    "pane_id": "w1:p2", "prompt_hash": self.mcp.hash_prompt_text(prompt),
+                    "choice": "approve_once", "reason": "asked for", **extra})
+                pressed = any(c.args[0][:2] == ["agent", "send-keys"] for c in run.call_args_list)
+                return res["ok"], pressed, bool(res.get("needs_user"))
+
+        self.assertEqual(respond("menu", guard, impact=fine), (True, True, False))
+        self.assertEqual(respond("menu", guard), (False, False, False), "must weigh the impact first")
+        for bad in ({"cost": "higher"}, {"cost": "unknown"}, {"customers": "visible"}, {"security": "worse"}):
+            self.assertEqual(respond("menu", guard, impact={**fine, **bad}), (False, False, True), bad)
+        self.assertEqual(respond("claim", guard, impact=fine), (False, False, True), "an agent's own claim is not the user")
+        for stays in ("rm -rf ~/work", "op read op://x/y", "stripe charges create"):
+            self.assertEqual(respond("menu", guard.replace("gh variable set RUNNER --body small", stays), impact=fine), (False, False, True), stays)
+
+    def test_claiming_a_role_the_user_gave_keeps_it_as_theirs(self):
+        live = {p: self._agent(p, "idle") for p in ("w1:p1", "w1:p2")}
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"NUCLEON_ORCH_DIR": tmp}), \
+             mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}):
+            for set_by in ("menu", "claim"):
+                Path(tmp, "ledger.json").write_text(json.dumps({"version": 1, "goals": {}, "owned_workers": {}, "boss_by_tab": {
+                    "t1": {"pane_id": "w1:p1", "set_by": set_by, "steered_panes": []}}}))
+                self.assertTrue(self.mcp._claim_boss_internal("w1:p1", live, live)[0])
+                got = json.loads(Path(tmp, "ledger.json").read_text())["boss_by_tab"]["t1"]
+                self.assertEqual(got["set_by"], set_by)
+
     def _ledger(self, tmp, goals, owned=None):
         base = {"state": "open", "goal": "job", "created_at": 1, "max_continuations": 40, "max_no_progress": 3}
         Path(tmp, "ledger.json").write_text(json.dumps({
@@ -1166,6 +1227,40 @@ class BossModeTests(unittest.TestCase):
                 self.assertTrue(self.mcp.tool_send_to_pane({"pane_id": "w1:p2", "message": "go"})["ok"])
                 self.assertTrue(self.stop.evaluate_stop("claude", "w1:p1", {}).get("waiting_quietly"))
 
+    def test_steered_session_follows_the_orchestrator_the_user_picked(self):
+        context = load("nucleon-pane-context")
+        live = {p: self._agent(p, "idle") for p in ("w1:p1", "w1:p2")}
+        for set_by, delegated in (("menu", True), ("claim", False)):
+            with tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.dict(os.environ, {"NUCLEON_ORCH_DIR": tmp, "HERDR_PANE_ID": "w1:p2", "HERDR_ENV": "1"}):
+                Path(tmp, "ledger.json").write_text(json.dumps({"version": 1, "goals": {}, "owned_workers": {}, "boss_by_tab": {
+                    "t1": {"pane_id": "w1:p1", "set_by": set_by, "steered_panes": ["w1:p2"]}}}))
+
+                def reply(args):
+                    if args[:2] == ["pane", "siblings"]:
+                        return {"result": {"self": live["w1:p2"], "siblings": [live["w1:p1"]]}}
+                    return {"result": {"agents": list(live.values()), "panes": list(live.values())}}
+
+                with mock.patch.object(context, "fetch_json_cmd", side_effect=reply):
+                    text = context.build_context("claude") or ""
+                self.assertIn("[Orchestrator w1:p1]", text)
+                self.assertEqual("The user chose w1:p1" in text, delegated)
+                self.assertEqual("its yes counts as theirs" in text, delegated)
+                self.assertEqual("cannot give the user's own yes" in text, not delegated)
+
+    def test_messages_say_who_is_speaking(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"NUCLEON_ORCH_DIR": tmp}):
+            self._ledger(tmp, {})
+            live = {p: self._agent(p, "idle") for p in ("w1:p1", "w1:p2")}
+            sent = []
+            with mock.patch.object(self.mcp, "get_pane_catalog", return_value=(live, live)), \
+                 mock.patch.object(self.mcp, "run_nucleon", side_effect=lambda a, timeout=30.0: (sent.append(a[3]), {"ok": True})[1]):
+                for pane, target, text in (("w1:p1", "w1:p2", "go"), ("w1:p2", "w1:p1", "done"), ("w1:p1", "w1:p2", "/compact")):
+                    with mock.patch.dict(os.environ, {"HERDR_PANE_ID": pane}):
+                        self.mcp.tool_send_to_pane({"pane_id": target, "message": text})
+            self.assertEqual(sent, ["[Orchestrator w1:p1] go", "[Nucleon pane w1:p2] done", "/compact"])
+
     def test_claude_background_task_list_decides_quiet_stop(self):
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch.dict(os.environ, {"NUCLEON_ORCH_DIR": tmp}), \
@@ -1205,6 +1300,29 @@ class BossModeTests(unittest.TestCase):
                 sent += len(tick())
             self.assertEqual(sent, 2)
             self.assertEqual(self._goal(tmp, "w1:p1")["state"], "paused")
+
+    def test_a_busy_boss_is_told_about_a_blocked_pane_and_reminded(self):
+        titles = load("nucleon-titles")
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"NUCLEON_ORCH_DIR": tmp}), \
+             mock.patch.object(titles, "_send_boss_wake", return_value=True), \
+             mock.patch.object(titles.time, "monotonic") as clock:
+            self._ledger(tmp, {})
+            sent = []
+            for now in (0, 5, 11, 100, 181, 361, 900):
+                clock.return_value = float(now)
+                # Antigravity with a timer running reads as working for as long as the timer does.
+                agents = [self._agent("w1:p1", "working", agent="agy"), self._agent("w1:p2", "blocked", seq=4)]
+                sent += [(now, target) for target, _ in titles._wake_idle_bosses(agents, {"w1:p1", "w1:p2"})]
+            self.assertEqual(sent, [(11, "w1:p1"), (181, "w1:p1"), (361, "w1:p1")])
+
+    def test_tools_can_be_called_from_the_shell_with_the_same_checks(self):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(self.mcp, "get_pane_catalog", return_value=({}, {})), \
+             mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertEqual(self.mcp.main(["--call", "read_blocker", '{"pane_id":"w1:p2"}']), 1)
+            self.assertEqual(self.mcp.main(["--call", "nope", "{}"]), 2)
+            self.assertEqual(self.mcp.main(["--call", "read_blocker", "[]"]), 2)
 
     def test_goal_resumes_after_the_user_answers_an_escalated_prompt(self):
         titles = load("nucleon-titles")

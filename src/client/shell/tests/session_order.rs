@@ -461,6 +461,28 @@ fn a_split_tab_is_one_session_with_every_logo_and_the_most_urgent_state() {
 }
 
 #[test]
+fn a_split_session_is_done_only_when_every_pane_has_stopped() {
+    use AgentStatus::{Blocked, Done, Idle, Working};
+    let shown = |left, right, background: bool| {
+        let left = in_tab(triage_agent("a", left, false, 2), "split");
+        let mut right = in_tab(triage_agent("b", right, false, 2), "split");
+        if background {
+            right.tokens.push(("activity".into(), "background".into()));
+        }
+        let row = super::super::triage::TriageState::default()
+            .session_state(&ClientEndpointId::Local, &[&left, &right])
+            .unwrap();
+        (row.status, row.background)
+    };
+    assert_eq!(shown(Done, Working, false), (Working, false));
+    assert_eq!(shown(Working, Done, false), (Working, false));
+    assert_eq!(shown(Done, Working, true), (Working, true));
+    assert_eq!(shown(Idle, Working, true), (Working, true));
+    assert_eq!(shown(Working, Blocked, false), (Blocked, false));
+    assert_eq!(shown(Done, Idle, false), (Done, false));
+}
+
+#[test]
 fn a_split_session_sorts_by_its_most_urgent_pane_and_a_click_goes_to_it() {
     let mut state = state_with_split(AgentStatus::Idle, AgentStatus::Blocked);
     state.compose(100, 50).expect("frame");

@@ -378,7 +378,12 @@ impl App {
         if !terminal.is_agent_terminal() {
             return None;
         }
-        let pane = self.pane_metadata(ws_idx, pane_id)?;
+        let mut pane = self.pane_metadata(ws_idx, pane_id)?;
+        set_activity_token(
+            &mut pane.tokens,
+            terminal.background_work
+                && pane.agent_status == crate::api::schema::AgentStatus::Working,
+        );
         Some(crate::api::schema::AgentInfo {
             terminal_id: pane.terminal_id,
             name: terminal.agent_name.clone(),
@@ -417,6 +422,18 @@ impl App {
                 agent.name.as_deref() == Some(name) && agent.terminal_id != except_terminal_id
             })
             .collect()
+    }
+}
+
+/// The detector owns `activity=background`. Older helpers also report it, a poll
+/// late and for up to their token's lifetime, so their value is dropped here.
+fn set_activity_token(tokens: &mut std::collections::HashMap<String, String>, background: bool) {
+    const TOKEN: &str = "activity";
+    const BACKGROUND: &str = "background";
+    if background {
+        tokens.insert(TOKEN.to_owned(), BACKGROUND.to_owned());
+    } else if tokens.get(TOKEN).is_some_and(|value| value == BACKGROUND) {
+        tokens.remove(TOKEN);
     }
 }
 
@@ -478,7 +495,24 @@ pub(super) enum AgentRenameError {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_agent_name;
+    use super::{set_activity_token, valid_agent_name};
+
+    #[test]
+    fn the_detector_owns_the_background_activity_token() {
+        let mut tokens = std::collections::HashMap::from([("model".to_owned(), "opus".to_owned())]);
+        set_activity_token(&mut tokens, true);
+        assert_eq!(
+            tokens.get("activity").map(String::as_str),
+            Some("background")
+        );
+        // A late helper report must not outlive the detector's own verdict.
+        set_activity_token(&mut tokens, false);
+        assert_eq!(tokens.get("activity"), None);
+        // Other uses of the token, and other tokens, are left alone.
+        tokens.insert("activity".to_owned(), "deploying".to_owned());
+        set_activity_token(&mut tokens, false);
+        assert_eq!(tokens.len(), 2);
+    }
 
     #[test]
     fn agent_names_use_a_small_cli_safe_grammar() {

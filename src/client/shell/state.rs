@@ -76,7 +76,11 @@ pub(super) enum PaneOrchestratorMenu {
     /// Another pane holds the role.
     TakeOver,
     /// This pane holds the role. `swap_to` is the pane it can hand the role to.
-    Current { swap_to: Option<String> },
+    Current {
+        swap_to: Option<String>,
+        /// The user gave the role, rather than the agent claiming it.
+        acts_for_user: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

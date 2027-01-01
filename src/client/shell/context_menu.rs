@@ -69,9 +69,15 @@ impl ClientContextMenuOverlay {
                             Action::PaneSetOrchestrator,
                         ));
                     }
-                    PaneOrchestratorMenu::Current { swap_to } => {
+                    PaneOrchestratorMenu::Current {
+                        swap_to,
+                        acts_for_user,
+                    } => {
                         if swap_to.is_some() {
                             items.push(item("Swap orchestrator", Action::PaneSwapOrchestrator));
+                        }
+                        if !acts_for_user {
+                            items.push(item("Let it act for me", Action::PaneSetOrchestrator));
                         }
                         items.push(item("Clear orchestrator", Action::PaneClearOrchestrator));
                     }
@@ -850,6 +856,7 @@ impl ClientShellState {
                     .filter(can_direct)
                     .find(|other| other.tab_id == agent.tab_id && other.pane_id != pane_id)
                     .map(|other| other.pane_id.clone()),
+                acts_for_user: self.boss_ledger.acts_for_user(pane_id),
             },
         }
     }
@@ -892,12 +899,18 @@ impl ClientShellState {
         match (action, menu) {
             (
                 ClientContextMenuAction::PaneSetOrchestrator,
-                PaneOrchestratorMenu::Make | PaneOrchestratorMenu::TakeOver,
+                PaneOrchestratorMenu::Make
+                | PaneOrchestratorMenu::TakeOver
+                | PaneOrchestratorMenu::Current {
+                    acts_for_user: false,
+                    ..
+                },
             ) => self.assign_orchestrator(&endpoint_id, &tab_id, &pane_id, outcome),
             (
                 ClientContextMenuAction::PaneSwapOrchestrator,
                 PaneOrchestratorMenu::Current {
                     swap_to: Some(other),
+                    ..
                 },
             ) => self.assign_orchestrator(&endpoint_id, &tab_id, &other, outcome),
             (

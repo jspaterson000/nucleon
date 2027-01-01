@@ -909,3 +909,89 @@ contains = ["active"]
 "#;
     assert!(parse_manifest(manifest).is_err());
 }
+
+fn write_remote_claude(content: &str) {
+    let path = crate::detect::manifest_update::remote_manifest_path(Agent::Claude);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+    reload_manifests();
+}
+
+const REMOTE_CLAUDE: &str = r#"
+id = "claude"
+version = "9999.1.1"
+min_engine_version = 1
+updated_at = "2026-06-10T12:00:00Z"
+
+[[rules]]
+id = "prompt"
+state = "idle"
+contains = ["prompt-marker"]
+"#;
+
+fn footer(text: &str) -> String {
+    format!("prompt-marker\n{}\n{text}\n", "─".repeat(40))
+}
+
+#[test]
+fn supplements_extend_a_newer_remote_manifest() {
+    with_manifest_dirs("supplement-remote", || {
+        write_remote_claude(REMOTE_CLAUDE);
+        let explain = explain(Agent::Claude, &footer("mode on · 1 shell · more"));
+
+        assert!(matches!(
+            explain.source,
+            Some(ManifestSource::Remote { .. })
+        ));
+        assert_eq!(explain.state, AgentState::Working);
+        assert!(explain.into_detection().background_work);
+    });
+}
+
+#[test]
+fn a_manifest_rule_wins_over_the_supplement_with_its_id() {
+    with_manifest_dirs("supplement-same-id", || {
+        write_remote_claude(
+            &REMOTE_CLAUDE.replace("id = \"prompt\"", "id = \"background_shells_working\""),
+        );
+        let explain = explain(Agent::Claude, &footer("mode on · 1 shell · more"));
+
+        assert_eq!(explain.state, AgentState::Idle);
+        assert!(!explain.into_detection().background_work);
+    });
+}
+
+#[test]
+fn a_local_override_replaces_supplements_too() {
+    with_manifest_dirs("supplement-override", || {
+        let path = override_path(Agent::Claude).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, REMOTE_CLAUDE).unwrap();
+        reload_manifests();
+
+        let explain = explain(Agent::Claude, &footer("mode on · 1 shell · more"));
+        assert_eq!(explain.state, AgentState::Idle);
+    });
+}
+
+#[test]
+fn all_supplements_parse_and_belong_to_a_bundled_manifest() {
+    for (id, content) in SUPPLEMENTS {
+        let supplement = parse_manifest(content).unwrap_or_else(|err| panic!("{id}: {err}"));
+        assert_eq!(supplement.id, *id);
+        let (_, bundled) = BUNDLED_MANIFESTS
+            .iter()
+            .find(|(bundled_id, _)| bundled_id == id)
+            .unwrap_or_else(|| panic!("{id} has no bundled manifest"));
+        let mut manifest = parse_manifest(bundled).unwrap();
+        let bundled_rules = manifest.rules.len();
+        append_supplement(&mut manifest);
+        assert_eq!(
+            manifest.rules.len(),
+            bundled_rules + supplement.rules.len(),
+            "{id}: a bundled rule now shadows a supplement"
+        );
+        validate_manifest(&manifest).unwrap();
+        compile_manifest(&manifest).unwrap();
+    }
+}

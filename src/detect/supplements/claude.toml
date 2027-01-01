@@ -1,0 +1,18 @@
+# Nucleonic rules added on top of the active Claude Code manifest, bundled or
+# remote. A local override file in ~/.config/herdr/agent-detection replaces both.
+id = "claude"
+
+# The turn has ended but a background shell, task or monitor still runs, so
+# Claude resumes by itself. Evidence: Claude Code 2.1.357 footer
+#   "⏵⏵ auto mode on · 1 shell · ← 1 agent · ↓ to manage"
+# "← 1 agent" is a link to the agents view. It counts other sessions and is there
+# even in a new session with no prompt, so an arrow count is never evidence.
+# Running subagents are listed below it, and leave the list when they finish:
+#   "◯ general-purpose  Reviewing the diff      24m 31s · ↓ 336.0k tokens"
+[[rules]]
+id = "background_shells_working"
+state = "working"
+priority = 960
+region = "after_last_horizontal_rule"
+visible_working = true
+line_regex = ['(?:^|[·,])\s*[1-9]\d*\s+(?:shells?|background tasks?|monitors?|(?:local\s+)?agents?)(?:\s*[·,]|\s{2,}|\s*$)|^\s*◯\s+\S.*\s\d+[hms]\s.*\btokens\s*$']

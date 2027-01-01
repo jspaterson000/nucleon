@@ -1,0 +1,57 @@
+# Nucleonic rules added on top of the active Antigravity manifest, bundled or
+# remote. A local override file in ~/.config/herdr/agent-detection replaces both.
+#
+# Antigravity 1.6 can show a session list on the left, so each line reads
+# "<list> │ <conversation>". Rules anchored to the line start cannot see the
+# conversation then, and a busy agent reads as idle. Rows of the list can also
+# start with "●" or a spinner that belongs to another session.
+id = "agy"
+
+# Dialogs with a task panel or a second footer row below them.
+[[rules]]
+id = "wide_permission_prompt"
+state = "blocked"
+priority = 300
+region = "bottom_non_empty_lines(8)"
+visible_blocker = true
+contains = ["navigate"]
+any = [
+  { contains = ["tab amend"] },
+  { contains = ["edit/expand command"] },
+  { contains = ["full diff"] },
+]
+not = [{ contains = ["tab complete"] }]
+
+[[rules]]
+id = "wide_question_prompt"
+state = "blocked"
+priority = 295
+region = "bottom_non_empty_lines(8)"
+visible_blocker = true
+contains = ["navigate", "esc skip"]
+
+[[rules]]
+id = "wide_footer_working"
+state = "working"
+priority = 110
+region = "bottom_non_empty_lines(6)"
+visible_working = true
+line_regex = ['^(?:[^│]*│)?\s*(?:─{3,}\s*)?esc to cancel\b']
+
+[[rules]]
+id = "side_list_spinner_working"
+state = "working"
+priority = 100
+region = "bottom_non_empty_lines(14)"
+visible_working = true
+line_regex = ['^[^│]*│\s*[\x{2801}-\x{28FF}]+\s+\S']
+
+# Back at the prompt with tasks, subagents or timers still running. The count must
+# share its line with footer text, so a reply that mentions "3 tasks" is ignored.
+[[rules]]
+id = "background_tasks_working"
+state = "working"
+priority = 95
+region = "bottom_non_empty_lines(8)"
+visible_working = true
+line_regex = ['(?:(?:\? for shortcuts|accept-edits|Gemini|Claude|GPT).*·\s*[1-9]\d*\s+(?:background\s+)?(?:tasks?|subagents?|timers?)\b|·\s*[1-9]\d*\s+(?:background\s+)?(?:tasks?|subagents?|timers?)\b.*(?:accept-edits|Gemini|Claude|GPT)|^(?:[^│]*│)?\s*●\s+\[\d{2}:\d{2}:\d{2}\].*\brunning\b)']

@@ -1466,6 +1466,13 @@ impl AppState {
                 })
                 .into_iter()
                 .collect(),
+            AppEvent::BackgroundWorkObserved { pane_id, active } => self
+                .update_terminal_state(pane_id, |terminal| {
+                    terminal.background_work = active;
+                    None
+                })
+                .into_iter()
+                .collect(),
             AppEvent::StateChanged {
                 pane_id,
                 agent,
@@ -3023,6 +3030,27 @@ mod tests {
         let terminal = state.terminals.get(&terminal_id).unwrap();
         assert_eq!(terminal.state, AgentState::Working);
         assert_eq!(terminal.detected_agent, Some(Agent::Pi));
+    }
+
+    #[test]
+    fn background_work_observation_never_changes_the_agent_state() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        let pane_id = state.workspaces[1].tabs[0].root_pane;
+        let terminal_id = state.workspaces[1]
+            .pane_state(pane_id)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        let before = state.terminals[&terminal_id].state;
+
+        let updates = state.handle_app_event(AppEvent::BackgroundWorkObserved {
+            pane_id,
+            active: true,
+        });
+
+        assert!(updates.is_empty());
+        assert!(state.terminals[&terminal_id].background_work);
+        assert_eq!(state.terminals[&terminal_id].state, before);
     }
 
     #[test]

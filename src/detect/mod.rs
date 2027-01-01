@@ -36,6 +36,9 @@ pub struct AgentDetection {
     /// activity is the normal working authority; this remains diagnostic
     /// metadata and for non-PTY fallback paths.
     pub visible_working: bool,
+    /// True when the turn is over and only background work (shells, tasks,
+    /// monitors, subagents) still runs. Always paired with `Working`.
+    pub background_work: bool,
 }
 
 /// Which agent we detected running in a pane.
@@ -322,6 +325,7 @@ pub fn detect_agent_with_osc(
             visible_idle: false,
             visible_blocker: false,
             visible_working: false,
+            background_work: false,
         };
     };
     manifest::detect_with_osc(

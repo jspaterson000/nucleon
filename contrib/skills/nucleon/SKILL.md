@@ -41,6 +41,7 @@ coordinate with, and direct sibling panes and spawned workers across harnesses
 
 - **One boss per tab**: roles live in the private ledger (`~/.local/state/nucleon/orch/ledger.json`), checked against the live server. Pane tokens are display-only.
 - **No guessing**: a plain split has no boss until set via the pane or sidebar right-click menu (Make / Swap / Clear orchestrator), split picker ("steer" mode), or `orch_claim_boss` when the user asks you to direct the other pane. Only the user's menu can move an existing live boss. DeepSeek and NEAR can never be boss.
+- **Acting for the user**: when the user picks the orchestrator themselves (right-click menu or split picker), it decides as they would. Security comes first, then cost, then customers. It may give their sign-off on guards and approved production steps by passing `impact`; anything worse or unknown goes to the user. A role an agent claimed for itself does not carry this until the user picks **Let it act for me**.
 - **Two-step approvals (boss only, on by default; off-switch `[session] boss_approve_prompts = false`)**:
   1. Call `read_blocker(pane_id)` to inspect the prompt text and obtain `prompt_hash`.
   2. Call `respond_to_blocker(pane_id, prompt_hash, choice, reason)` with `choice` in `approve_once`, `deny`, `answer`, or `escalate_to_user`. Never offer always-allow, trust-all, or mode changes.

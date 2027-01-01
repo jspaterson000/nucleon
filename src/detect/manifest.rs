@@ -263,6 +263,22 @@ const BUNDLED_MANIFESTS: &[(&str, &str)] = &[
     ("copilot", include_str!("manifests/github-copilot.toml")),
 ];
 
+/// Nucleonic rules appended to the bundled or remote manifest of an agent. They
+/// live apart from the manifests so remote updates neither drop nor conflict
+/// with them. A rule already in the manifest wins over a supplement with its id.
+const SUPPLEMENTS: &[(&str, &str)] = &[
+    ("agy", include_str!("supplements/antigravity.toml")),
+    ("claude", include_str!("supplements/claude.toml")),
+];
+
+/// Rules that mean the turn is over and only background work is left.
+const BACKGROUND_WORK_RULES: &[&str] = &[
+    "background_agents_working",
+    "background_mcp_task_working",
+    "background_shells_working",
+    "background_tasks_working",
+];
+
 static MANIFEST_CACHE: OnceLock<RwLock<ManifestCache>> = OnceLock::new();
 static MANIFEST_RELOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -419,7 +435,13 @@ pub fn explain_for_label(agent_label: &str, screen_content: &str) -> DetectionEx
 
 impl DetectionExplain {
     fn into_detection(self) -> AgentDetection {
+        let background_work = self.state == AgentState::Working
+            && self
+                .matched_rule
+                .as_ref()
+                .is_some_and(|rule| BACKGROUND_WORK_RULES.contains(&rule.id.as_str()));
         AgentDetection {
+            background_work,
             state: self.state,
             skip_state_update: self.skip_state_update,
             visible_idle: self.visible_idle,
@@ -686,13 +708,29 @@ fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
     }
 }
 
+fn append_supplement(manifest: &mut AgentManifest) {
+    let Some((id, content)) = SUPPLEMENTS.iter().find(|(id, _)| *id == manifest.id) else {
+        return;
+    };
+    let supplement = parse_manifest(content)
+        .unwrap_or_else(|err| panic!("bundled {id} supplement is invalid: {err}"));
+    for rule in supplement.rules {
+        if !manifest.rules.iter().any(|known| known.id == rule.id) {
+            manifest.rules.push(rule);
+        }
+    }
+}
+
 fn loaded_manifest(
-    manifest: AgentManifest,
+    mut manifest: AgentManifest,
     source: ManifestSource,
     warning: Option<String>,
     cached_remote_version: Option<String>,
     local_override_shadowing_remote: bool,
 ) -> Result<LoadedManifest, String> {
+    if !matches!(source, ManifestSource::Override(_)) {
+        append_supplement(&mut manifest);
+    }
     let compiled_rules = compile_manifest(&manifest)?.into();
     Ok(LoadedManifest {
         manifest,

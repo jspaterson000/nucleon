@@ -447,6 +447,18 @@ impl BossLedgerCache {
         previous_boss
     }
 
+    /// True when the user gave the role themselves, so the orchestrator acts for them.
+    /// A role an agent claimed through its own tool does not carry that.
+    pub(super) fn acts_for_user(&self, pane_id: &str) -> bool {
+        self.raw.boss_by_tab.values().any(|entry| {
+            entry.pane_id == pane_id
+                && matches!(
+                    entry.set_by.as_str(),
+                    "menu" | "split_steer" | "split_worker"
+                )
+        })
+    }
+
     /// Sidebar user menu: clear boss role on `pane_id`.
     pub(super) fn clear_boss(
         &mut self,
@@ -1487,6 +1499,20 @@ mod tests {
             Action::PaneSetOrchestrator,
         );
         assert_eq!(kind(&shell, "w1:p1"), Some(PaneRoleKind::Boss));
+        assert!(shell.boss_ledger.acts_for_user("w1:p1"));
+        // An agent's own claim is not the user's choice until they confirm it here.
+        let _ = shell.boss_ledger.mutate_ledger(|ledger| {
+            ledger.boss_by_tab.get_mut("t1").unwrap().set_by = "claim".into();
+            true
+        });
+        assert!(!shell.boss_ledger.acts_for_user("w1:p1"));
+        pick(
+            &mut shell,
+            "w1:p1",
+            "Let it act for me",
+            Action::PaneSetOrchestrator,
+        );
+        assert!(shell.boss_ledger.acts_for_user("w1:p1"));
         pick(
             &mut shell,
             "w1:p1",

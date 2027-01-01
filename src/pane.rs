@@ -333,6 +333,25 @@ async fn publish_codex_prompt_observation(
     }
 }
 
+/// `active` is `None` when the screen gave no verdict, which keeps the last one.
+async fn publish_background_work_observation(
+    state_events: &mpsc::Sender<AppEvent>,
+    pane_id: PaneId,
+    active: Option<bool>,
+    last_active: &mut bool,
+) {
+    let Some(active) = active.filter(|active| active != last_active) else {
+        return;
+    };
+    *last_active = active;
+    if let Err(err) = state_events
+        .send(AppEvent::BackgroundWorkObserved { pane_id, active })
+        .await
+    {
+        warn!(pane = pane_id.raw(), %err, "failed to deliver background work observation");
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct AgentDetectionPublishUpdate {
     state: AgentState,
@@ -965,6 +984,7 @@ fn spawn_basic_detection_task(
         let mut agent_startup_grace_until = None;
         let mut pending_idle = PendingIdleConfirmation::default();
         let mut last_codex_prompt_ready = false;
+        let mut last_background_work = false;
         let mut last_self_reported_shell_check = None;
         let mut agent_job = AgentJobTracker::default();
 
@@ -980,6 +1000,9 @@ fn spawn_basic_detection_task(
                     publish_codex_prompt_observation(
                         &state_events, pane_id, Some(Agent::Codex), "", None, false,
                         &mut last_codex_prompt_ready,
+                    ).await;
+                    publish_background_work_observation(
+                        &state_events, pane_id, Some(false), &mut last_background_work,
                     ).await;
                     agent_presence = AgentDetectionPresence::from_agent(None);
                     state = AgentState::Unknown;
@@ -1193,6 +1216,13 @@ fn spawn_basic_detection_task(
                 screen_detection.as_ref(),
                 process_exited,
                 &mut last_codex_prompt_ready,
+            )
+            .await;
+            publish_background_work_observation(
+                &state_events,
+                pane_id,
+                screen_detection.map(|detection| detection.background_work),
+                &mut last_background_work,
             )
             .await;
             let Some(screen_detection) = screen_detection else {
@@ -2890,6 +2920,7 @@ impl PaneRuntime {
                 let mut agent_startup_grace_until = None;
                 let mut pending_idle = PendingIdleConfirmation::default();
                 let mut last_codex_prompt_ready = false;
+                let mut last_background_work = false;
                 let mut last_self_reported_shell_check = None;
                 let mut agent_job = AgentJobTracker::default();
 
@@ -2915,6 +2946,9 @@ impl PaneRuntime {
                             publish_codex_prompt_observation(
                                 &state_events, pane_id, Some(Agent::Codex), "", None, false,
                                 &mut last_codex_prompt_ready,
+                            ).await;
+                            publish_background_work_observation(
+                                &state_events, pane_id, Some(false), &mut last_background_work,
                             ).await;
                             agent_presence = AgentDetectionPresence::from_agent(None);
                             state = AgentState::Unknown;
@@ -3201,6 +3235,13 @@ impl PaneRuntime {
                         screen_detection.as_ref(),
                         process_exited,
                         &mut last_codex_prompt_ready,
+                    )
+                    .await;
+                    publish_background_work_observation(
+                        &state_events,
+                        pane_id,
+                        screen_detection.map(|detection| detection.background_work),
+                        &mut last_background_work,
                     )
                     .await;
                     let Some(screen_detection) = screen_detection else {
@@ -6744,6 +6785,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_work_is_published_only_when_the_verdict_changes() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let pane_id = PaneId::from_raw(42);
+        let mut last = false;
+        // Same verdict, or a screen without one: nothing to say.
+        for observed in [Some(false), None] {
+            publish_background_work_observation(&tx, pane_id, observed, &mut last).await;
+            assert!(rx.try_recv().is_err());
+        }
+        for (observed, expected) in [(Some(true), true), (Some(false), false)] {
+            publish_background_work_observation(&tx, pane_id, observed, &mut last).await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(AppEvent::BackgroundWorkObserved { active, .. }) if active == expected
+            ));
+            publish_background_work_observation(&tx, pane_id, None, &mut last).await;
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn codex_prompt_observation_revokes_on_working_or_skipped_screen() {
         let (tx, mut rx) = mpsc::channel(4);
         let pane_id = PaneId::from_raw(42);
@@ -6753,6 +6815,7 @@ mod tests {
             visible_idle: false,
             visible_blocker: false,
             visible_working: false,
+            background_work: false,
         };
         let mut last_ready = false;
         let prompt = "› Ask Codex to do anything";
