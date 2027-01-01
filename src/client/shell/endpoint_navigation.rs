@@ -113,12 +113,17 @@ impl ClientShellState {
         else {
             return false;
         };
+        let lead_pane_id = pane_id.clone();
         let pane_id = self.session_click_target(&endpoint_id, pane_id);
-        self.focus_or_activate(
-            endpoint_id,
+        if self.focus_or_activate(
+            endpoint_id.clone(),
             ClientEndpointFocusTarget::Pane(pane_id),
             outcome,
-        );
+        ) {
+            self.pending_agent_focus =
+                Some((endpoint_id, lead_pane_id, std::time::Instant::now()));
+            outcome.repaint = true;
+        }
         true
     }
 
@@ -281,6 +286,18 @@ impl ClientShellState {
                 }
                 _ => unreachable!("endpoint agent navigation"),
             };
+            if matches!(
+                action,
+                KeybindAction::PreviousAgent | KeybindAction::NextAgent
+            ) {
+                let order = agents
+                    .iter()
+                    .map(|target| (target.endpoint_id.clone(), target.pane_id.clone()))
+                    .collect();
+                self.triage.touch_nav_order_freeze(order);
+            } else {
+                self.triage.clear_nav_order_freeze();
+            }
             let target = &agents[next];
             let focus_pane =
                 self.session_click_target(&target.endpoint_id, target.pane_id.clone());

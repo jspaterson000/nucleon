@@ -74,6 +74,7 @@ pub(crate) fn render_collapsed_sidebar(
     usage: &super::usage::Usage,
     hovered_pane: Option<&str>,
     selected_workspace_id: Option<&str>,
+    spinner_frame: usize,
     hits: &mut ShellHitMap,
 ) {
     if config.agent_first_sidebar {
@@ -85,6 +86,7 @@ pub(crate) fn render_collapsed_sidebar(
             triage,
             usage,
             hovered_pane,
+            spinner_frame,
             hits,
         );
         return;
@@ -244,6 +246,7 @@ fn render_agent_first_collapsed_single(
     triage: &super::triage::TriageState,
     usage: &super::usage::Usage,
     hovered_pane: Option<&str>,
+    spinner_frame: usize,
     hits: &mut ShellHitMap,
 ) {
     use crate::api::schema::AgentStatus;
@@ -268,7 +271,11 @@ fn render_agent_first_collapsed_single(
         rows.sort_by_key(|row| {
             (
                 row.lane,
-                super::triage::TriageState::status_group(row.status, row.seen, row.background),
+                if row.testing {
+                    2
+                } else {
+                    super::triage::TriageState::status_group(row.status, row.seen, row.background)
+                },
                 std::cmp::Reverse(super::triage::TriageState::lane_priority(
                     row.status,
                     row.manual_status,
@@ -293,7 +300,7 @@ fn render_agent_first_collapsed_single(
         let row_bg = if row.focused {
             Some(palette.active_row_bg)
         } else if hovered {
-            Some(ratatui::style::Color::Rgb(14, 14, 16))
+            Some(ratatui::style::Color::Rgb(11, 11, 14))
         } else {
             None
         };
@@ -326,6 +333,24 @@ fn render_agent_first_collapsed_single(
                 "▎",
                 with_bg(Style::default().fg(palette.accent)),
             );
+        } else if row.status == AgentStatus::Done && !row.seen {
+            put_text(
+                buffer,
+                rect.x,
+                y,
+                1,
+                "▏",
+                with_bg(Style::default().fg(palette.green)),
+            );
+        } else if row.testing {
+            put_text(
+                buffer,
+                rect.x,
+                y,
+                1,
+                "▏",
+                with_bg(Style::default().fg(palette.yellow)),
+            );
         }
         let (logo_glyph, logo_color) = row
             .agent_icons
@@ -341,10 +366,22 @@ fn render_agent_first_collapsed_single(
             with_bg(Style::default().fg(logo_color)),
         );
         if rect.width >= 5 {
-            let (st_glyph, st_color) = if row.seen {
-                ("✓", palette.subtext0)
+            let (st_glyph, st_color) = if row.status == AgentStatus::Blocked {
+                (
+                    status_icon(row.status, config.status_indicators),
+                    palette.red,
+                )
+            } else if row.testing {
+                (super::super::spinner_glyph(spinner_frame), palette.yellow)
+            } else if row.seen {
+                ("✓", palette.overlay0)
             } else if row.background {
                 ("◌", palette.overlay0)
+            } else if row.status == AgentStatus::Working {
+                (
+                    super::super::spinner_glyph(spinner_frame),
+                    status_color(row.status, palette),
+                )
             } else if row.status == AgentStatus::Idle {
                 ("·", palette.surface1)
             } else {
@@ -699,6 +736,7 @@ pub(crate) fn render_sidebar(
         state.triage,
         state.hovered_agent.map(|(_, p)| p.as_str()),
         state.hovered_agent_note.map(|(_, p)| p.as_str()),
+        state.spinner_frame,
         state.agent_scroll,
         hits,
     );

@@ -1,9 +1,9 @@
 #!/bin/sh
 # Nucleon installer.
-#   curl -fsSL https://github.com/jspaterson000/nucleonic/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/jspaterson000/nucleon/releases/latest/download/install.sh | sh
 set -eu
 
-MANIFEST_URL="${NUCLEON_MANIFEST_URL:-${NUCLEONIC_MANIFEST_URL:-https://github.com/jspaterson000/nucleonic/releases/latest/download/nucleon.json}}"
+MANIFEST_URL="${NUCLEON_MANIFEST_URL:-${NUCLEONIC_MANIFEST_URL:-https://github.com/jspaterson000/nucleon/releases/latest/download/nucleon.json}}"
 LIB_DIR="$HOME/.local/lib/nucleon"
 BIN_DIR="$HOME/.local/bin"
 SOURCE=0

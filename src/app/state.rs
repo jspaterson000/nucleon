@@ -524,6 +524,32 @@ impl Palette {
         }
     }
 
+    /// Obsidian — pure-black Linear/Omarchy cockpit palette.
+    /// Colour belongs strictly to provider marks and actionable signals.
+    pub fn obsidian() -> Self {
+        Self {
+            accent: Color::Rgb(212, 212, 216),
+            panel_bg: Color::Rgb(0, 0, 0),
+            sidebar_bg: Color::Reset,
+            active_row_bg: Color::Rgb(16, 16, 20),
+            selection_bg: Color::Rgb(30, 30, 38),
+            surface0: Color::Rgb(20, 20, 24),
+            surface1: Color::Rgb(32, 32, 38),
+            surface_dim: Color::Rgb(28, 28, 33),
+            overlay0: Color::Rgb(108, 108, 117),
+            overlay1: Color::Rgb(189, 189, 196),
+            text: Color::Rgb(237, 237, 236),
+            subtext0: Color::Rgb(148, 148, 156),
+            mauve: Color::Rgb(158, 158, 166),
+            green: Color::Rgb(124, 198, 141),
+            yellow: Color::Rgb(229, 181, 103),
+            red: Color::Rgb(240, 106, 100),
+            blue: Color::Rgb(220, 220, 224),
+            teal: Color::Rgb(110, 196, 192),
+            peach: Color::Rgb(218, 152, 123),
+        }
+    }
+
     /// Resolve a theme by name. Returns None for unknown names.
     pub fn from_name(name: &str) -> Option<Self> {
         match crate::config::canonical_theme_name(name)? {
@@ -545,6 +571,7 @@ impl Palette {
             "rose-pine" => Some(Self::rose_pine()),
             "rose-pine-dawn" => Some(Self::rose_pine_dawn()),
             "vesper" => Some(Self::vesper()),
+            "obsidian" => Some(Self::obsidian()),
             _ => None,
         }
     }

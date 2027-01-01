@@ -134,7 +134,13 @@ impl ClientShellState {
             hovered_usage_row: self.hovered_usage_row,
             hovered_agent: self.hovered_agent.as_ref(),
             hovered_agent_note: self.hovered_agent_note.as_ref(),
+            pending_agent_focus: self
+                .pending_agent_focus
+                .as_ref()
+                .filter(|(_, _, at)| at.elapsed() < std::time::Duration::from_millis(1500))
+                .map(|(ep, pane, _)| (ep, pane.as_str())),
             hovered_machine: self.hovered_machine.as_ref(),
+            spinner_frame: self.spinner_frame,
         };
         if let Some(snapshot) = local_snapshot {
             render::render_sidebar(
@@ -310,7 +316,13 @@ impl ClientShellState {
                 hovered_usage_row: self.hovered_usage_row,
                 hovered_agent: self.hovered_agent.as_ref(),
                 hovered_agent_note: self.hovered_agent_note.as_ref(),
+                pending_agent_focus: self
+                    .pending_agent_focus
+                    .as_ref()
+                    .filter(|(_, _, at)| at.elapsed() < std::time::Duration::from_millis(1500))
+                    .map(|(ep, pane, _)| (ep, pane.as_str())),
                 hovered_machine: self.hovered_machine.as_ref(),
+                spinner_frame: self.spinner_frame,
             },
         );
         self.hits.panes = surface

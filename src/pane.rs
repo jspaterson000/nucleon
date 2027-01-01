@@ -2,18 +2,18 @@ use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
 };
 
 use bytes::Bytes;
 use portable_pty::CommandBuilder;
 #[cfg(all(test, unix))]
-use portable_pty::{native_pty_system, PtySize};
-use ratatui::{layout::Rect, Frame};
+use portable_pty::{PtySize, native_pty_system};
+use ratatui::{Frame, layout::Rect};
 #[cfg(test)]
 use tokio::sync::watch;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{Notify, mpsc};
 #[cfg(not(windows))]
 use tracing::debug;
 use tracing::{error, info, warn};
@@ -35,17 +35,18 @@ mod terminal;
 mod xtgettcap;
 
 use self::agent_detection::{
-    codex_prompt_ready, decide_detection_screen_read, decide_screen_detection_publish,
+    AGENT_PENDING_IDLE_RECHECK, AGENT_STARTUP_GRACE_WINDOW, DetectionPublishDecision,
+    DetectionScreenReadDecision, DetectionScreenReadInput, DetectionTextCache,
+    PendingIdleConfirmation, ScreenDetectionPublishInput, codex_prompt_ready,
+    decide_detection_screen_read, decide_screen_detection_publish,
     detection_update_for_publish_with_osc, mark_detection_content_changed,
-    observe_detection_content_change, DetectionPublishDecision, DetectionScreenReadDecision,
-    DetectionScreenReadInput, DetectionTextCache, PendingIdleConfirmation,
-    ScreenDetectionPublishInput, AGENT_PENDING_IDLE_RECHECK, AGENT_STARTUP_GRACE_WINDOW,
+    observe_detection_content_change,
 };
 use self::background_agent::{AgentJobStatus, AgentJobTracker};
-#[cfg(test)]
-pub(crate) use self::terminal::test_encode_key_for_app;
 #[cfg(unix)]
 pub use self::terminal::InputState;
+#[cfg(test)]
+pub(crate) use self::terminal::test_encode_key_for_app;
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub(crate) use self::terminal::{
     TerminalCompressionStep, TerminalDirtyPatch, TerminalDirtyPatchOutcome, TerminalReadSnapshot,
@@ -350,6 +351,61 @@ async fn publish_background_work_observation(
     {
         warn!(pane = pane_id.raw(), %err, "failed to deliver background work observation");
     }
+}
+
+const TEST_ACTIVITY_RECHECK: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Suppress transient screen-detection `Idle -> Working` blips right after a pane
+/// viewport resize (`SIGWINCH` redraws from e.g. toggling the 1-row orchestrator bar).
+const RESIZE_ACTIVITY_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(1200);
+
+fn recently_resized(
+    last_resize_at: &Mutex<Option<std::time::Instant>>,
+    now: std::time::Instant,
+) -> bool {
+    last_resize_at
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .is_some_and(|at| now.saturating_duration_since(at) < RESIZE_ACTIVITY_COOLDOWN)
+}
+
+async fn publish_test_activity_observation(
+    state_events: &mpsc::Sender<AppEvent>,
+    pane_id: PaneId,
+    active: bool,
+    last_active: &mut bool,
+) {
+    if active == *last_active {
+        return;
+    }
+    *last_active = active;
+    if let Err(err) = state_events
+        .send(AppEvent::TestActivityObserved { pane_id, active })
+        .await
+    {
+        warn!(pane = pane_id.raw(), %err, "failed to deliver test activity observation");
+    }
+}
+
+async fn probe_and_publish_test_activity(
+    state_events: &mpsc::Sender<AppEvent>,
+    pane_id: PaneId,
+    pid: u32,
+    should_probe: bool,
+    now: std::time::Instant,
+    last_check: &mut Option<std::time::Instant>,
+    last_active: &mut bool,
+) {
+    if !should_probe {
+        publish_test_activity_observation(state_events, pane_id, false, last_active).await;
+        return;
+    }
+    if last_check.is_some_and(|last| now.duration_since(last) < TEST_ACTIVITY_RECHECK) {
+        return;
+    }
+    *last_check = Some(now);
+    let active = crate::platform::pane_running_test(pid);
+    publish_test_activity_observation(state_events, pane_id, active, last_active).await;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -951,6 +1007,7 @@ fn spawn_basic_detection_task(
     terminal: Arc<PaneTerminal>,
     content_seq: Arc<AtomicU64>,
     detection_content_seq: Arc<AtomicU64>,
+    last_resize_at: Arc<Mutex<Option<std::time::Instant>>>,
     full_lifecycle_authority_active: Arc<AtomicBool>,
     self_reported_agent_active: Arc<AtomicBool>,
     state_events: mpsc::Sender<AppEvent>,
@@ -985,6 +1042,8 @@ fn spawn_basic_detection_task(
         let mut pending_idle = PendingIdleConfirmation::default();
         let mut last_codex_prompt_ready = false;
         let mut last_background_work = false;
+        let mut last_running_test = false;
+        let mut last_test_check: Option<std::time::Instant> = None;
         let mut last_self_reported_shell_check = None;
         let mut agent_job = AgentJobTracker::default();
 
@@ -1004,6 +1063,10 @@ fn spawn_basic_detection_task(
                     publish_background_work_observation(
                         &state_events, pane_id, Some(false), &mut last_background_work,
                     ).await;
+                    publish_test_activity_observation(
+                        &state_events, pane_id, false, &mut last_running_test,
+                    ).await;
+                    last_test_check = None;
                     agent_presence = AgentDetectionPresence::from_agent(None);
                     state = AgentState::Unknown;
                     last_visible_idle = false;
@@ -1051,6 +1114,21 @@ fn spawn_basic_detection_task(
             let foreground_pgid = (pid > 0)
                 .then(|| crate::detect::foreground_process_group_id(pid))
                 .flatten();
+            let should_probe_tests = pid > 0
+                && (lifecycle_authority_active
+                    || state == AgentState::Working
+                    || last_running_test
+                    || (agent.is_none() && foreground_pgid.is_some_and(|pgid| pgid != pid)));
+            probe_and_publish_test_activity(
+                &state_events,
+                pane_id,
+                pid,
+                should_probe_tests,
+                now,
+                &mut last_test_check,
+                &mut last_running_test,
+            )
+            .await;
             let process_group_changed =
                 foreground_group_changed(foreground_pgid, last_foreground_pgid);
             let should_check_process = pid > 0 && {
@@ -1260,6 +1338,14 @@ fn spawn_basic_detection_task(
                     visible_working,
                     process_exited: publish_process_exited,
                 } => {
+                    if new_state == AgentState::Working
+                        && state == AgentState::Idle
+                        && !agent_changed
+                        && !publish_process_exited
+                        && recently_resized(&last_resize_at, now)
+                    {
+                        continue;
+                    }
                     apply_agent_detection_publish_update(
                         state_events.clone(),
                         pane_id,
@@ -1541,6 +1627,7 @@ pub struct PaneRuntime {
     content_seq: Arc<AtomicU64>,
     content_write_lock: Arc<Mutex<()>>,
     detection_content_seq: Arc<AtomicU64>,
+    last_resize_at: Arc<Mutex<Option<std::time::Instant>>>,
     full_lifecycle_authority_active: Arc<AtomicBool>,
     self_reported_agent_active: Arc<AtomicBool>,
     detect_reset_notify: Arc<Notify>,
@@ -1802,6 +1889,12 @@ fn shutdown_pane_processes(
     }
     pids.sort_unstable();
     pids.dedup();
+    // Snapshot each process's start token once so PID reuse during the grace
+    // window can never redirect SIGTERM/SIGKILL to an unrelated new process.
+    let tracked: Vec<(u32, Option<u64>)> = pids
+        .iter()
+        .map(|&pid| (pid, crate::platform::process_start_token(pid)))
+        .collect();
 
     for (signal, grace) in [
         (
@@ -1817,8 +1910,24 @@ fn shutdown_pane_processes(
             std::time::Duration::from_millis(250),
         ),
     ] {
-        crate::platform::signal_processes(&pids, signal);
-        if wait_for_processes_to_exit(&pids, child_pid, child_wait_completed, grace) {
+        let verified_pids: Vec<u32> = tracked
+            .iter()
+            .filter_map(|&(pid, token)| {
+                let expected = token?;
+                (crate::platform::process_start_token(pid) == Some(expected)).then_some(pid)
+            })
+            .collect();
+        if verified_pids.is_empty() {
+            info!(
+                pane = pane_id.raw(),
+                pid = child_pid,
+                ?signal,
+                "pane session terminated"
+            );
+            return;
+        }
+        crate::platform::signal_processes(&verified_pids, signal);
+        if wait_for_processes_to_exit(&verified_pids, child_pid, child_wait_completed, grace) {
             info!(
                 pane = pane_id.raw(),
                 pid = child_pid,
@@ -2677,12 +2786,14 @@ impl PaneRuntime {
 
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
+        let last_resize_at = Arc::new(Mutex::new(None));
         let (detect_handle, detect_reset_notify, pending_release) = spawn_basic_detection_task(
             pane_id,
             child_pid.clone(),
             terminal.clone(),
             content_seq.clone(),
             detection_content_seq.clone(),
+            last_resize_at.clone(),
             full_lifecycle_authority_active.clone(),
             self_reported_agent_active.clone(),
             events,
@@ -2702,6 +2813,7 @@ impl PaneRuntime {
             content_seq,
             content_write_lock,
             detection_content_seq,
+            last_resize_at,
             full_lifecycle_authority_active,
             self_reported_agent_active,
             detect_reset_notify,
@@ -2872,6 +2984,7 @@ impl PaneRuntime {
         };
 
         // --- Detection task ---
+        let last_resize_at = Arc::new(Mutex::new(None));
         let (detect_handle, detect_reset_notify, pending_release) = if agent_detection
             == AgentDetection::Enabled
         {
@@ -2887,6 +3000,7 @@ impl PaneRuntime {
             let state_events = events.clone();
             let text_content_seq = content_seq.clone();
             let detection_content_seq = detection_content_seq.clone();
+            let last_resize_at_for_task = last_resize_at.clone();
             let full_lifecycle_authority_active_for_task = full_lifecycle_authority_active.clone();
             let self_reported_agent_active_for_task = self_reported_agent_active.clone();
             let render_notify = render_notify.clone();
@@ -2921,6 +3035,8 @@ impl PaneRuntime {
                 let mut pending_idle = PendingIdleConfirmation::default();
                 let mut last_codex_prompt_ready = false;
                 let mut last_background_work = false;
+                let mut last_running_test = false;
+                let mut last_test_check: Option<Instant> = None;
                 let mut last_self_reported_shell_check = None;
                 let mut agent_job = AgentJobTracker::default();
 
@@ -2950,6 +3066,10 @@ impl PaneRuntime {
                             publish_background_work_observation(
                                 &state_events, pane_id, Some(false), &mut last_background_work,
                             ).await;
+                            publish_test_activity_observation(
+                                &state_events, pane_id, false, &mut last_running_test,
+                            ).await;
+                            last_test_check = None;
                             agent_presence = AgentDetectionPresence::from_agent(None);
                             state = AgentState::Unknown;
                             last_visible_idle = false;
@@ -3025,6 +3145,22 @@ impl PaneRuntime {
                         (_, true) => detect::foreground_process_group_id(pid),
                         _ => last_foreground_pgid,
                     };
+                    let should_probe_tests = pid > 0
+                        && (lifecycle_authority_active
+                            || state == AgentState::Working
+                            || last_running_test
+                            || (agent_presence.current_agent().is_none()
+                                && foreground_pgid.is_some_and(|pgid| pgid != pid)));
+                    probe_and_publish_test_activity(
+                        &state_events,
+                        pane_id,
+                        pid,
+                        should_probe_tests,
+                        now,
+                        &mut last_test_check,
+                        &mut last_running_test,
+                    )
+                    .await;
                     #[cfg(windows)]
                     if pid > 0 && foreground_observation_due {
                         let retry =
@@ -3279,6 +3415,14 @@ impl PaneRuntime {
                             visible_working,
                             process_exited: publish_process_exited,
                         } => {
+                            if new_state == AgentState::Working
+                                && state == AgentState::Idle
+                                && !agent_changed
+                                && !publish_process_exited
+                                && recently_resized(&last_resize_at_for_task, now)
+                            {
+                                continue;
+                            }
                             apply_agent_detection_publish_update(
                                 state_events.clone(),
                                 pane_id,
@@ -3326,6 +3470,7 @@ impl PaneRuntime {
             content_seq,
             content_write_lock,
             detection_content_seq,
+            last_resize_at,
             full_lifecycle_authority_active,
             self_reported_agent_active,
             detect_reset_notify,
@@ -3398,6 +3543,9 @@ impl PaneRuntime {
         self.content_seq.fetch_add(1, Ordering::Release);
         drop(_content_write_guard);
         self.compression.wake();
+        if let Ok(mut guard) = self.last_resize_at.lock() {
+            *guard = Some(std::time::Instant::now());
+        }
         mark_detection_content_changed(&self.detection_content_seq);
         self.io.resize(
             rows,
@@ -3437,6 +3585,9 @@ impl PaneRuntime {
         self.content_seq.fetch_add(1, Ordering::Release);
         drop(guard);
         self.compression.wake();
+        if let Ok(mut guard) = self.last_resize_at.lock() {
+            *guard = Some(std::time::Instant::now());
+        }
         mark_detection_content_changed(&self.detection_content_seq);
         result
     }
@@ -3972,6 +4123,7 @@ impl PaneRuntime {
             self.terminal.clone(),
             self.content_seq.clone(),
             self.detection_content_seq.clone(),
+            self.last_resize_at.clone(),
             self.full_lifecycle_authority_active.clone(),
             self.self_reported_agent_active.clone(),
             events,
@@ -4119,6 +4271,7 @@ impl PaneRuntime {
                 content_seq: Arc::new(AtomicU64::new(0)),
                 content_write_lock: Arc::new(Mutex::new(())),
                 detection_content_seq: Arc::new(AtomicU64::new(0)),
+                last_resize_at: Arc::new(Mutex::new(None)),
                 full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
                 self_reported_agent_active: Arc::new(AtomicBool::new(false)),
                 detect_reset_notify: Arc::new(Notify::new()),
@@ -4309,15 +4462,19 @@ mod tests {
         runtime.clear_screen().unwrap();
         assert_eq!(runtime.visible_text(), before);
         runtime.test_process_pty_bytes(b"\x1b[?1049l");
-        assert!(runtime
-            .recent_unwrapped_text_snapshot(100)
-            .text
-            .contains("one"));
+        assert!(
+            runtime
+                .recent_unwrapped_text_snapshot(100)
+                .text
+                .contains("one")
+        );
         runtime.clear_screen().unwrap();
-        assert!(!runtime
-            .recent_unwrapped_text_snapshot(100)
-            .text
-            .contains("one"));
+        assert!(
+            !runtime
+                .recent_unwrapped_text_snapshot(100)
+                .text
+                .contains("one")
+        );
         assert!(runtime.visible_text().contains("five"));
     }
 
@@ -4471,9 +4628,10 @@ mod tests {
         cmd.env_remove(FISH_HANDLE_REFLOW_ENV_VAR);
         cmd.env("FISH_HANDLE_REFLOW", "1");
         apply_pane_terminal_env(&mut cmd);
-        assert!(cmd
-            .iter_full_env_as_str()
-            .any(|entry| entry == (FISH_HANDLE_REFLOW_ENV_VAR, "0")));
+        assert!(
+            cmd.iter_full_env_as_str()
+                .any(|entry| entry == (FISH_HANDLE_REFLOW_ENV_VAR, "0"))
+        );
     }
 
     #[test]
@@ -5474,6 +5632,7 @@ mod tests {
             content_seq: Arc::new(AtomicU64::new(0)),
             content_write_lock: Arc::new(Mutex::new(())),
             detection_content_seq: Arc::new(AtomicU64::new(0)),
+            last_resize_at: Arc::new(Mutex::new(None)),
             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
@@ -5514,6 +5673,7 @@ mod tests {
             content_seq: Arc::new(AtomicU64::new(0)),
             content_write_lock: Arc::new(Mutex::new(())),
             detection_content_seq: Arc::new(AtomicU64::new(0)),
+            last_resize_at: Arc::new(Mutex::new(None)),
             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),

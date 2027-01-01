@@ -2,168 +2,140 @@
 
 # NUCLEON
 
-### The terminal cockpit for parallel coding agents.
+### GUI-grade design & agent intelligence. Bare-metal Rust speed. Zero Electron.
 
-**Inbox-zero triage · Live 7-day quota pacing · Fullscreen provider-tinted Braille telemetry · Pure-black native Rust.**
+**Inbox-zero triage · Hash-verified Orchestrator Mode · Moment-by-moment usage & all-model telemetry · Pure-black native terminal.**
 
-Run 8–12 agents across Claude Code, Codex, Gemini, and remote Linux workstations without losing track of what needs you — or burning blind into rate limits.
-
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-242428?style=flat-square&labelColor=0a0a0c)](LICENSE)
-[![Built in Rust](https://img.shields.io/badge/rust-single_binary-242428?style=flat-square&labelColor=0a0a0c)](#quick-start)
-[![Platforms](https://img.shields.io/badge/macOS_%7C_Linux-SSH_multi--host-242428?style=flat-square&labelColor=0a0a0c)](#features)
-[![Zero Electron](https://img.shields.io/badge/zero-electron-242428?style=flat-square&labelColor=0a0a0c)](#why-nucleon)
+*An opinionated upgrade to [Herdr](https://github.com/herdrdev/herdr) (Apache-2.0) — upstream owns the runtime, Nucleon owns the cockpit.*
 
 <br/>
 
-![Nucleon Agent-First Workspace](assets/nucleon-hero.svg)
+![Nucleon Pure-Black Agent Cockpit](assets/nucleon-hero.png)
 
 </div>
 
----
+```bash
+curl -fsSL https://github.com/jspaterson000/nucleon/releases/latest/download/install.sh | sh
+```
 
-## Why Nucleon?
-
-Running **one** coding agent in a terminal tab is easy. Running **8–12 agents in parallel** across Claude Code (multiple accounts), Codex, Gemini / Antigravity, OpenCode, and a remote Linux workstation turns normal multiplexers into chaos:
-
-- Finished agents lose their status the moment you glance at them.
-- Blocked approval prompts hide inside workspace trees while you're on another machine.
-- You burn through 5-hour and 7-day rate limits blindly until a session hits a wall.
-- Split panes fragment one task across multiple noisy rows.
-
-**Nucleon** extends [Herdr](https://github.com/herdrdev/herdr) (Apache-2.0) into an opinionated, keyboard-first cockpit built specifically for high-concurrency agent workflows:
-
-| Capability | Plain Multiplexer / Stock Herdr | **Nucleon** |
-|---|---|---|
-| **Session list** | Workspace trees; done state clears on focus | **`Now / Next / Later` triage inbox**, sticky `done` latches, `seen` & `background` states |
-| **Split tabs** | Separate row per pane | **Merged into one calm row** with every provider logo (`◆ sonnet² / ◇ codex`) & most urgent status |
-| **Rate limits** | Check each CLI manually | **Sidebar usage cluster** with **7-day pacing ticks (`│`)**, hover pacing readouts, & scoped model ticks (`┃`) |
-| **Analytics** | None | **Fullscreen Braille Telemetry (`Cmd+U` / click usage)** — stacked multi-provider velocity, hit-time forecasts, adaptive rhythm views, model leaderboard |
-| **Collapsed mode** | Minimal workspace numbers | **7-col Icon Dock Rail** (`Cmd+\` / `Cmd+B`) with brand logos, status dots, telemetry & machine toggles |
-| **Navigation** | Manual cycling | **1-chord inbox triage** — `Cmd+J` next needs me / bounce back, `Cmd+Shift+D` handled & auto-advance, `Cmd+1..9` direct jump |
-| **Onboarding** | Manual TOML editing | **`nucleon setup`** pure-black interactive TUI with live preview & auto-CLI detection |
-| **Quick Ask** | Open a new pane | **`Option+Q` (`✦ ask`)** floating instant modal (Codex Fast default, `Tab` → DeepSeek Flash) |
-| **Multi-harness** | Manual copy/paste between panes | **`Option+Shift+S` Split & Steer + `nucleon` MCP & live sibling hooks** across Antigravity, Codex, Claude Code, and OpenCode |
+Works on macOS (Apple Silicon & Intel) and Linux (ARM64 & x86-64). Single native Rust binary. Runs every coding agent you already pay for — **Claude Code, Codex, Gemini / Antigravity, OpenCode, DeepSeek, Cursor**, and plain shells — locally and over SSH.
 
 ---
 
-## Fullscreen Telemetry (`Cmd+U` or click `usage`)
+## Don't Trade Bare-Metal Speed for Modern Features
 
-Know exactly how fast you're burning across every provider, account, and machine — without leaving your terminal.
+Developers have been moving out of the terminal into heavy Electron shells and bloated desktop GUIs just to get the features modern AI workflows demand: clean session triage, live quota tracking, multi-agent orchestration, visual clarity, and real session lifecycle management.
+
+**You shouldn't have to give up native terminal speed, keyboard velocity, or SSH to get a world-class interface.**
+
+Nucleon brings the full design craft and intelligence of a dedicated AI workstation directly into your native terminal — pure `#000000` obsidian aesthetics, instant 0ms navigation close to the machine, and zero browser runtime overhead.
+
+---
+
+## Why Upgrade from Stock Herdr (or Leave Electron Behind)?
+
+Stock [Herdr](https://github.com/herdrdev/herdr) gives you a rock-solid, fast Rust multiplexer with SSH machines. **Nucleon transforms that foundation into a complete agent operating environment:**
+
+| Capability | Electron / GUI Wrappers | Stock Herdr / Multiplexers | **Nucleon** |
+|---|---|---|---|
+| **Runtime & feel** | Heavy Chromium / Electron RAM & lag | Native Rust | **Bare-metal native Rust — instant, zero padding, full SSH** |
+| **Session triage** | Basic tab/workspace lists | Workspace tree; `done` clears on focus | **`Now / Next / Later` inbox, sticky `done`, `seen`, `background`, live `testing` & Braille spinners** |
+| **Session lifecycle** | Often leaves orphan child processes | Manual pane/workspace teardown | **Clean session close (kills full spawned process tree safely), pinned notes, live focus cards & merged split rows** |
+| **Multi-agent orchestration** | Locked to one IDE or blind YOLO | Hooks & API primitives | **Orchestrator Mode (`⌥⇧S`) — boss/worker splits, sub-second wakeups, hash-verified approvals & hard `reserved_for_user` guards** |
+| **Usage & quota intelligence** | Vendor-locked billing meters | None | **Live moment-by-moment sidebar bars with 7-day pacing ticks (`│`), scoped model caps (`┃`), & hover pace readouts** |
+| **All-model telemetry** | None or single-vendor | None | **Fullscreen 24-bit Braille dashboard (`⌘U`) — stacked token velocity, hit-time forecasts, rhythm heatmaps & model rankings** |
+| **Design & density** | Chrome-heavy cards & modals | Classic TUI | **Pure-black Linear/Omarchy aesthetic, 7-col Icon Dock Rail (`⌘\`), `⌥Q` Quick Ask modal, & interactive `nucleon setup`** |
+
+*Nucleon is an independent Apache-2.0 fork of [Herdr](https://github.com/herdrdev/herdr). All upstream SSH, split layouts, copy mode, and plugin capabilities continue to work out of the box.*
+
+---
+
+## Everything You Moved to a GUI For — Native in Your Terminal
+
+### Inbox-Zero Triage & Complete Session Management
+- **`Now / Next / Later` lanes** — keep urgent and active work right in front of you while parking low-priority threads into compact 1-line `Later` rows (`⌘⇧L` / `⌘⇧U`).
+- **Sticky `done` & `seen` states** — glancing at a finished agent no longer erases its green checkmark. Read the output, mark it handled (`⌘⇧D`), or let it settle cleanly into `seen` / `background`.
+- **Live `testing` detection & animated Braille spinners** — know at a glance whether an agent is thinking, actively running your test suite (amber `testing`), finished (`done`), or blocked (`needs me`).
+- **Pinned notes & live focus cards** — every session shows a crisp 1-line live summary (`› …`) of what it's doing right now; right-click → **Add note** to pin a persistent note (`↳ …`). Hover either line for the full wrapped card.
+- **Merged split-pane sessions** — pair Claude with Codex or a test runner in a split tab; Nucleon represents the entire split as one calm sidebar row carrying every provider logo and surfacing whichever pane needs attention.
+- **Real session removal & process cleanup** — closing a session actually tears down the pane's entire spawned tree (test runners, tool subshells, MCP helpers) without ever touching detached Nucleon servers or sibling sessions.
+- **One-chord sweep (`⌘J`)** — jump directly to the top `needs me` or `done` session across Mac and remote Linux hosts; press `⌘J` again when caught up to **bounce straight back** to where you were working.
+
+### Orchestrator Mode — Autonomous Approvals Without YOLO
+Stop choosing between babysitting 40 routine `cargo test` prompts and running `--dangerously-skip-permissions`.
+
+Nucleon's built-in MCP server (`contrib/nucleon-mcp`) and sub-second Unix-socket watcher let one **orchestrator** pane supervise workers across any mix of harnesses (Antigravity / Gemini, Claude Code, Codex, OpenCode):
+
+1. **Two-step live-dialog `prompt_hash` verification** — the boss calls `read_blocker`, inspects the full dialog, and passes its SHA-256 `prompt_hash` to `respond_to_blocker`. Nucleon re-reads and re-hashes the active dialog immediately before sending a single `Enter`; if the dialog changed, approval aborts.
+2. **One-time only, fail-closed** — permanent options (`Yes, and don't ask again` / `Always allow`) can never be selected. Truncated, off-screen, or ambiguous dialog boundaries fail closed (`prompt_not_fully_visible` / `prompt_start_ambiguous`) and escalate to you.
+3. **Two-tier human-in-the-loop boundary** — spending money, sign-in/credentials, sending messages as you, folder/hook trust, irreversible deletes/overwrites (`rm -rf` outside safe build dirs, `git push --force`, `DROP TABLE`), and disabling safety controls are always reserved for you (`Now #1` via `⌘J`). Production releases, protected-branch pushes, and sign-off guards are also blocked for self-claimed roles — and can only be decided by a boss you explicitly assigned from the menu after it checks `impact` (`security`, `cost`, `customers`).
+4. **Sub-second event wakeups** — direct Unix socket RPC (`~1ms`) and event-driven watcher notifications wake the boss in `<500ms` when any worker blocks, finishes, or errors.
+
+### Moment-by-Moment Usage Intelligence & All-Model Telemetry (`⌘U`)
+Know exactly where you stand across **every provider, account, model, and machine** — refreshed continuously in the sidebar and one keystroke away in fullscreen.
 
 <div align="center">
 
-![Nucleon Fullscreen Telemetry](assets/nucleon-telemetry.svg)
+![Nucleon Fullscreen All-Model Braille Telemetry](assets/nucleon-telemetry.png)
 
 </div>
 
-- **7-Day Pacing Ticks (`│`)** — every weekly bar marks where *today* sits in the 7-day reset window. Bar left of `│` = under pace; bar past `│` = burning hot. Hover any sidebar usage row for an instant live readout (`│ 52% wk · 14% under (~73%)`).
-- **Per-Model Scoped Limits (`┃`)** — lavender tick overlays model-specific caps directly onto the account's row with zero extra vertical clutter.
-- **Fullscreen Braille Dashboard (`contrib/nucleon-telemetry`)** — press `Cmd+U` (or click anywhere on the sidebar `usage` panel) for a borderless, pure-black 24-bit TrueColor dashboard: stacked multi-provider Braille velocity curves (`Claude` coral, `Gemini` blue, `Codex` ivory), Monte Carlo hit-time forecasts, timeframe-adaptive rhythm panels (`24h` hourly pulse, `7d` day×time-of-day matrix with daily totals, `30d` daily pulse, `all` streak calendar), and ranked model usage across every machine.
+- **7-Day Pacing Ticks (`│`)** — every weekly sidebar bar marks where *right now* sits in the reset window. Bar left of `│` = under pace; bar past `│` = burning hot. Hover any usage row for an instant live readout (`│ 52% wk · 14% under`).
+- **Per-Model Scoped Caps (`┃`)** — lavender tick overlays model-specific limits directly onto the account row with zero extra clutter.
+- **Fullscreen 24-bit Braille Telemetry (`⌘U` or click `usage`)** — stacked provider-tinted Braille velocity curves, hit-time forecasts, timeframe-adaptive rhythm views (`24h` hourly pulse, `7d` week rhythm matrix with daily totals, `30d` daily pulse, `all` streak calendar), and ranked model usage across **Claude Code, Codex, Gemini / Antigravity, DeepSeek, OpenCode, OpenRouter, and local models**. Reads local Claude Code, Codex, and OpenCode logs automatically out of the box.
 
----
-
-## Features
-
-### Inbox-Zero Triage for Agents
-- **`Now / Next / Later` lanes** keep active and waiting agents at the top while parked sessions collapse into compact 1-line rows.
-- **Sticky `done` tracking** — clicking a finished agent to read its output keeps its green tick until you reply, move on (`seen`), or mark it handled.
-- **Live session focus & pinned notes** — sessions show a concise live 1-line status (`› …`) of what they're focusing on right now; right-click any session → **Add note** to pin a custom note (`↳ …`) that overrides the live status. Hover over either line to read the full wrapped card beside the sidebar.
-- **1-chord sweep** — press `Cmd+J` to jump straight to the highest-priority `needs me` or `done` session across Mac and remote Linux hosts; press `Cmd+J` again when caught up to **bounce right back** to where you were working. Press `Cmd+Shift+D` to mark handled and auto-advance to the next session waiting on you.
-- **Merged split-pane sessions** — pair Claude with Codex or a test runner in a split tab; Nucleon keeps them on one sidebar row carrying both provider logos and surfacing whichever pane needs you.
-
-### Pure-Black Obsidian Craft
-- **Calm colour hierarchy** — pure `#000000` canvas where colour belongs strictly to provider brands (`◆` Claude, `◇` Codex, `✦` Antigravity / Gemini, `◈` OpenCode, `▸` Cursor) and actionable signals (red = `needs me`, sage = `done`). Setup adds the real provider logos in iTerm and Ghostty.
-- **7-column Collapsed Icon Dock Rail** — collapse the sidebar (`Cmd+\`, `Cmd+B`, or `«`) into a sleek pure-black icon rail with full-width brand logos, status dots, active/blocked `▎` rails, telemetry trigger (`◔`), and compact machine indicators.
-- **Minimal Machines Bar** — hairline-embedded `─ machines ─` header matching `─ usage ─`, OS glyphs, active focus rail, dynamic height for 3+ machines, optional live CPU% pressure pills, and quiet `sleeping ○` status for on-demand cloud workers. See [`contrib/remote-workers.md`](./contrib/remote-workers.md).
-
-### Interactive Setup & Zero-Friction Helpers
-- **`nucleon setup`** — pure-black terminal wizard with live sidebar preview, automatic agent CLI detection, 1-click **usage account linking** (safely installs or chains Claude Code's `statusLine` hook with backup, optional 2nd Claude account, automatic Codex detection, and custom drop-ins), built-in **remote SSH machine linking** (`~/.ssh/config` discovery or manual host entry), automatic `nucleon` skill + MCP + ambient sibling hook wiring, and a ready-to-run `~/.local/bin/nucleon` wrapper.
-- **Privacy-first session titling, live focus & launcher** — `contrib/nucleon-titles` and `contrib/nucleon-name` run **100% locally** by default. They use Claude Code's own session titles and fast local extractors (opt in to `NUCLEON_NAME_LLM=1` for LLM titles); `contrib/nucleon-launch` gives `Cmd+N` a fast repo/worktree/host picker that supports wake-on-demand remote workers.
+### Pure-Black Design Craft & Multi-Host Workflows
+- **Obsidian colour discipline** — pure `#000000` canvas where colour belongs strictly to provider brands and actionable signals (coral = `needs me`, amber = `testing`, sage = `done`).
+- **7-col Icon Dock Rail (`⌘\` / `⌘B`)** — collapse the sidebar into a crisp icon dock with brand logos, live status dots/spinners, telemetry trigger, and compact machine indicators.
+- **Instant Quick Ask (`⌥Q`)** — pop open a floating sidekick modal without losing your place or spinning up another session.
+- **Multi-host over SSH + sleeping cloud workers** — run local Mac and remote Linux workstations side by side, with wake-on-demand remote GPU/build hosts (`sleeping ○`) and zero-downtime `live-handoff` upgrades that keep every live pane intact.
 
 ---
 
 ## Quick Start
 
-Works on macOS and Linux (Apple Silicon, ARM64 and x86-64). Needs `python3`.
-
 ```bash
-curl -fsSL https://github.com/jspaterson000/nucleonic/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/jspaterson000/nucleon/releases/latest/download/install.sh | sh
 ```
 
-The installer downloads the latest build, checks it, and opens setup. Setup then:
+The installer verifies the SHA-256 checksum, installs the binary, and launches the interactive pure-black `nucleon setup` wizard, which:
 
-- connects Claude Code, Codex, Antigravity and OpenCode, so sessions show titles and status
-- shows usage for Claude Code, Codex and Antigravity
-- installs the provider logos and connects them to your terminal
-- installs the `nucleon` skill, MCP server, and ambient sibling-pane hooks across detected CLIs
-- starts live titles each time you open Nucleon
+- detects installed CLIs (**Claude Code, Codex, Antigravity, OpenCode**) and wires status/title hooks without clobbering existing settings
+- configures live quota tracking for Claude Code, Codex, Antigravity, and custom drop-ins
+- installs the crisp provider logo font for Ghostty and iTerm2
+- installs the `nucleon` MCP server, `SKILL.md`, and ambient sibling-pane hooks so your agents can coordinate immediately
 
-Setup adds to your existing agent hooks and status line. It does not replace them.
-
-**Start Nucleon**
+### Start Nucleon
 
 | Terminal | How to start |
 |---|---|
-| iTerm | Run `nucleon`. iTerm asks to change the profile: choose **Always Allow**, then start `nucleon` again. The tab uses the **Nucleon** profile (logos, `Cmd` and Option shortcuts) only while Nucleon is open. |
-| Ghostty | Restart Ghostty, then run `nucleon`. For `Cmd` shortcuts, see [Keyboard Velocity](#keyboard-velocity). |
-| Other terminals | Run `nucleon`. Plain symbols replace the logos. |
-
-In iTerm, setup also turns on "Right click bypasses context menu", so right-click opens the Nucleon menu. If the iTerm menu still opens, restart iTerm.
-
-Restart agents that were already open, so they can report their titles.
+| **Ghostty** | Restart Ghostty once after setup, then run `nucleon`. Add the `Cmd` keybinds below for 1-chord triage. |
+| **iTerm2** | Run `nucleon`. Accept the **Nucleon** profile prompt (**Always Allow**) for logos, `Cmd`/Option shortcuts, and right-click menus. |
+| **Other terminals** | Run `nucleon` directly — crisp Unicode symbols replace the custom logo font automatically. |
 
 ### Update
 
-Nucleon tells you when a new build is ready. Detach with `Ctrl+Space`, then `d`, and run:
+Nucleon notifies you when a new build lands on `main`. Update in place with:
 
 ```bash
 nucleon update
 ```
 
-This updates the app, helpers, logos, skill, and agent hooks. It keeps your `config.toml` and your personal settings.
+Updates the binary, helpers, logos, MCP server, and skill while preserving your `config.toml` and `~/.config/nucleon/env`.
 
-### Personal settings
+### Build from Source
 
-Put settings in `~/.config/nucleon/env`. Updates never change this file.
-
-```bash
-NUCLEON_USAGE_COLORS='claude=#6db08d'   # usage bar colours
-NUCLEON_CUSTOM_ICONS=1                  # logos in a terminal you configured yourself
-NUCLEON_KEEP_ITERM_PROFILE=1            # do not change the iTerm profile
-```
-
-To use the logos in another terminal, map `U+F5002-U+F5005` to the `Nucleonic Icons` font.
-
-### Other setup commands
+Requires Rust and Zig 0.16.
 
 ```bash
-nucleon setup                 # open setup again
-nucleon setup --defaults      # use the recommended settings without questions
-nucleon setup --refresh       # reinstall helpers, skill, logos and hooks; keep your config
-nucleon setup --print-config  # show the generated config.toml
-```
-
-### Titles are missing?
-
-- Restart the agent. Agents report their session when they start.
-- Check `~/.claude/settings.json` for `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`. Claude Code writes no titles while it is set.
-- Run `nucleon integration status` to see which agents are connected.
-
-### Build from source
-
-Needs Rust and Zig 0.16.
-
-```bash
-git clone https://github.com/jspaterson000/nucleonic
-cd nucleonic
+git clone https://github.com/jspaterson000/nucleon
+cd nucleon
 ./contrib/install.sh --from-source
 ```
 
 ---
 
 ## Keyboard Velocity
-
-Designed for Ghostty / modern Kitty-protocol terminals (macOS `Cmd` bindings map cleanly to `Alt` sequences in `config.toml`):
 
 | Shortcut | Action |
 |---|---|
@@ -172,13 +144,18 @@ Designed for Ghostty / modern Kitty-protocol terminals (macOS `Cmd` bindings map
 | `Cmd+Shift+L` / `Alt+Shift+L` | Move to / toggle `Later` lane |
 | `Cmd+Shift+U` / `Alt+Shift+U` | Move to / toggle `Next` lane |
 | `Cmd+1..9` / `Alt+1..9` | Direct jump to visible sidebar slot `1`–`9` |
-| `Cmd+↑/↓` / `Alt+↑/↓` | Walk triaged sessions across all machines |
+| `Option+↑/↓` | Walk triaged sessions smoothly across all machines |
 | `Cmd+K` / `Alt+K` | Fuzzy session navigator across all hosts |
 | `Cmd+\` or `Cmd+B` | Toggle 7-col Icon Dock Rail |
-| `Cmd+U` / `Alt+U` | Open fullscreen Braille Telemetry dashboard (or click `usage`) |
-| `Cmd+N` / `Alt+N` | Open session launcher popup |
+| `Cmd+U` / `Alt+U` | Open fullscreen all-model Braille Telemetry (or click `usage`) |
+| `Option+Q` | Open instant Quick Ask floating modal |
+| `Option+Shift+S` | Split & Steer a sibling worker pane (Orchestrator Mode) |
+| `Cmd+N` / `Alt+N` | Open repo / worktree / remote-host session launcher |
 
-The iTerm **Nucleon** profile includes the `Cmd` shortcuts. In Ghostty, add these lines to your config:
+<details>
+<summary>Ghostty keybindings &amp; personal environment overrides</summary>
+
+Add to `~/.config/ghostty/config`:
 
 ```ini
 macos-option-as-alt = true
@@ -196,95 +173,73 @@ keybind = super+arrow_up=csi:1;3A
 keybind = super+arrow_down=csi:1;3B
 ```
 
-All upstream prefix keybindings (`Ctrl+Space` or `Ctrl+B`), copy mode, pane splits, detach/reattach, SSH machines, and plugin APIs work out of the box.
+Personal overrides live in `~/.config/nucleon/env` (never overwritten by `nucleon update`):
+
+```bash
+NUCLEON_USAGE_COLORS='claude=#6db08d'   # override usage bar colours
+NUCLEON_CUSTOM_ICONS=1                  # force custom icon font in another terminal
+NUCLEON_KEEP_ITERM_PROFILE=1            # leave iTerm profile untouched
+```
+
+Setup helpers:
+
+```bash
+nucleon setup                 # re-open interactive setup
+nucleon setup --defaults      # non-interactive defaults
+nucleon setup --refresh       # refresh helpers, MCP, skill, logos & hooks; keep config
+nucleon integration status    # inspect connected coding-agent hooks
+```
+
+</details>
 
 ---
 
-## Provider-Agnostic Usage Protocol
+## Provider-Agnostic Usage Protocol & Multi-Host
 
-Point `NUCLEON_USAGE_COMMAND` (or `HERDR_USAGE_COMMAND`) to any executable that writes JSON to stdout.
+Point `NUCLEON_USAGE_COMMAND` to any executable outputting JSON, or drop `*.json` snapshots into `~/.cache/nucleon/usage.d/` (`nucleon-usage --sample cursor`).
 
-### Built-in collectors (`contrib/nucleon-usage`)
-1. **Codex CLI** — queried automatically via local `codex app-server` (`account/rateLimits/read`).
-2. **Claude Code** — add Claude Code's documented `statusLine` hook to `~/.claude/settings.json` (pass a short account tag like `1` / `2` for multi-account setups):
-   ```json
-   {
-     "statusLine": {
-       "type": "command",
-       "command": "nucleon-usage --claude-status 1"
-     }
-   }
-   ```
-   Already using a custom status line? Chain them cleanly:
-   ```json
-   "command": "sh -c 'in=$(cat); printf \"%s\" \"$in\" | nucleon-usage --claude-status 1; printf \"%s\" \"$in\" | /path/to/your-statusline'"
-   ```
-3. **Antigravity CLI** — read every five minutes with `agy -p /quota`. This uses no turns or tokens.
-4. **Any other provider (drop-in JSON)** — write any `*.json` file to `~/.cache/nucleon/usage.d/` (or generate an example via `nucleon-usage --sample cursor`):
-   ```json
-   {
-     "provider": "cursor",
-     "tag": "",
-     "icon": "▸",
-     "color": "#7fb5b5",
-     "status": "ok",
-     "windows": [
-       { "minutes": 300, "used_percent": 32.0, "resets_at": 1760010800 },
-       { "minutes": 10080, "used_percent": 48.0, "resets_at": 1760400000 }
-     ]
-   }
-   ```
+Built-in collectors (`contrib/nucleon-usage`) automatically gather live quota windows for **Codex CLI** (`codex app-server`), **Claude Code** (chained `statusLine` hook, single or multi-account), and **Antigravity / Gemini** (`agy -p /quota`, zero turns/tokens), while `contrib/nucleon-telemetry` aggregates token history across Claude Code, Codex, Gemini, DeepSeek, and OpenCode.
+
+For on-demand remote SSH workstations and sleeping GPU/build workers, see [`contrib/remote-workers.md`](./contrib/remote-workers.md).  
+For Orchestrator Mode tools, workflows, and agent integration, see [`contrib/skills/nucleon/SKILL.md`](./contrib/skills/nucleon/SKILL.md).
 
 <details>
-<summary>Full collector JSON schema &amp; environment variables</summary>
+<summary>Collector JSON schema &amp; environment variables</summary>
 
 ```json
 {
   "accounts": [
     {
       "provider": "claude",
-      "tag": "1",
+      "tag": "",
       "icon": "◆",
       "color": "#da7756",
       "status": "ok",
       "checked_at": 1760000000,
       "windows": [
-        { "minutes": 300, "used_percent": 24.0, "resets_at": 1760010800 },
-        { "minutes": 10080, "used_percent": 41.0, "resets_at": 1760400000 }
+        { "minutes": 300, "used_percent": 31.0, "resets_at": 1760010800 },
+        { "minutes": 10080, "used_percent": 48.0, "resets_at": 1760400000 }
       ]
     }
   ]
 }
 ```
 
-- `NUCLEON_AGENT_FIRST_SIDEBAR=1` — enable the agent-first triage sidebar, icon dock rail, and machines bar.
+- `NUCLEON_AGENT_FIRST_SIDEBAR=1` — enable the triage sidebar, icon dock rail, and machines bar.
 - `NUCLEON_USAGE_COMMAND=/path/to/collector` — command producing usage snapshot JSON.
-- `NUCLEON_USAGE_PROVIDERS=claude,codex` — optional comma-separated provider allowlist for `nucleon-usage`.
-- `NUCLEON_CUSTOM_ICONS=1` — show provider logos. The launcher sets this in terminals that map the logo font.
-- `NUCLEON_USAGE_COLORS=claude=#6db08d` — optional usage bar colours for each provider.
-- `NUCLEON_NAME_LLM=1` — opt in to LLM session titling in `nucleon-name` (default: `0`, 100% local heuristic).
-- `NUCLEON_HOST_METRICS_DIR=/path/to/dir` — directory holding `self.json` and `peer-<host>.json` live host CPU metrics for sidebar pills (default: `~/.local/state/compute`).
-- `NUCLEON_SLEEPING_HOSTS=cloud-box` — comma-separated labels of disabled on-demand cloud hosts rendered as muted `sleeping ○` instead of `disabled ○` (or configure `~/.config/nucleon/wakeable.json`; see [`contrib/remote-workers.md`](./contrib/remote-workers.md)).
-- `NUCLEON_DEV_ROOT=dev` — folder name relative to `$HOME` (e.g. `dev` for `~/dev`) mirrored across remote hosts by `contrib/nucleon-launch`.
-- `NUCLEON_RESTRICTED_PATHS=client-a,client-b` — optional comma-separated restricted path prefixes/segments (or configure `~/.config/nucleon/policy.json`) to block external providers like DeepSeek/NEAR from accessing sensitive workspaces.
+- `NUCLEON_USAGE_PROVIDERS=claude,codex,antigravity` — optional comma-separated provider allowlist.
+- `NUCLEON_CUSTOM_ICONS=1` — render provider brand glyphs from `Nucleonic Icons`.
+- `NUCLEON_NAME_LLM=1` — opt in to LLM session titling (default: `0`, 100% local extraction).
+- `NUCLEON_SLEEPING_HOSTS=gpu-01` — labels of on-demand remote hosts rendered as `sleeping ○`.
+- `NUCLEON_DEV_ROOT=dev` — folder relative to `$HOME` mirrored across remote hosts by `nucleon-launch`.
+- `NUCLEON_RESTRICTED_PATHS=client-a,client-b` — block external providers from accessing sensitive paths.
 
 </details>
 
 ---
 
-## Development
-
-```bash
-cargo build --release
-cargo test
-```
-
-See [`contrib/config.example.toml`](./contrib/config.example.toml) for a standalone pure-black configuration.
-
----
-
 ## License & Upstream Attribution
 
-Nucleon is an independent, Apache-2.0-licensed derivative fork of [**Herdr**](https://github.com/herdrdev/herdr) (based on `v0.9.5`). It is not affiliated with or endorsed by Herdr, Anthropic, OpenAI, Google, or Cursor.
+Nucleon is an independent, Apache-2.0-licensed derivative fork of [**Herdr**](https://github.com/herdrdev/herdr) (based on `v0.9.5`). It is not affiliated with or endorsed by Herdr, Anthropic, OpenAI, Google, DeepSeek, or Cursor.
 
 Per Apache-2.0 §4(b), modified and added files are documented in [`NOTICE`](./NOTICE). All upstream Herdr code remains copyright of the Herdr authors and contributors; see [`LICENSE`](./LICENSE) and [`SPONSORS.md`](./SPONSORS.md).

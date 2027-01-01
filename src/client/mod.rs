@@ -75,8 +75,8 @@ use terminal_geometry::{
 #[cfg(unix)]
 use terminal_geometry::{reported_cell_size_from_events, store_reported_cell_size};
 use terminal_setup::{
-    effective_mouse_capture, effective_sgr_pixel_mouse, set_mouse_capture,
-    setup_direct_attach_terminal, setup_terminal, should_draw_host_cursor, TerminalGuard,
+    TerminalGuard, effective_mouse_capture, effective_sgr_pixel_mouse, set_mouse_capture,
+    setup_direct_attach_terminal, setup_terminal, should_draw_host_cursor,
 };
 
 fn refresh_host_mouse_capture(enabled: bool, sgr_pixels: bool) {
@@ -108,11 +108,11 @@ use terminal_setup::{
     write_terminal_restore_postlude,
 };
 
-#[cfg(unix)]
-use attach::direct_attach_pixel_mouse;
 use attach::AttachEscapeState;
 #[cfg(unix)]
-use attach::{write_attach_semantic_action, AttachInputAction};
+use attach::direct_attach_pixel_mouse;
+#[cfg(unix)]
+use attach::{AttachInputAction, write_attach_semantic_action};
 use clipboard_images::{
     client_remote_image_paste_key, endpoint_accepts_local_images, write_remote_image_to_server,
 };
@@ -129,12 +129,12 @@ use frame_output::{
 };
 pub(crate) use handshake::probe_endpoint_negotiation;
 use handshake::{
-    client_shell_keybinding_source, do_handshake, is_remote_client_process,
-    HandshakePixelCapabilities,
+    HandshakePixelCapabilities, client_shell_keybinding_source, do_handshake,
+    is_remote_client_process,
 };
 #[cfg(test)]
 use handshake::{
-    direct_graphics_profile_values, handshake_read_timeout, REMOTE_HANDSHAKE_READ_TIMEOUT,
+    REMOTE_HANDSHAKE_READ_TIMEOUT, direct_graphics_profile_values, handshake_read_timeout,
 };
 use notifications::{handle_notify, handle_shell_notification_effects};
 #[cfg(test)]
@@ -145,19 +145,19 @@ use terminal_sessions::terminal_control_command_from_json;
 #[cfg(unix)]
 use std::collections::HashMap;
 use std::io::{self, Write as _};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use interprocess::local_socket::traits::Stream as _;
 use interprocess::TryClone as _;
+use interprocess::local_socket::traits::Stream as _;
 use tracing::{debug, info, warn};
 
 use crate::ipc::LocalStream;
 use crate::protocol::render_ansi;
-use crate::protocol::{self, ClientMessage, ServerMessage, MAX_GRAPHICS_FRAME_SIZE};
+use crate::protocol::{self, ClientMessage, MAX_GRAPHICS_FRAME_SIZE, ServerMessage};
 #[cfg(test)]
 use crate::protocol::{AttachScrollDirection, AttachScrollSource, NotifyKind};
 use crate::server::socket_paths::client_socket_path;
@@ -2336,6 +2336,7 @@ async fn run_client_loop(
                             | shell.tick_workspace_highlight(now)
                             | shell.tick_endpoint_error(now)
                             | shell.tick_usage(now)
+                            | shell.tick_spinner(now)
                             | shell.tick_quick_ask()
                             | shell.tick_boss_ledger(now);
                         if shell.tick_role_bar() {

@@ -9,7 +9,7 @@ use crate::detect::{Agent, AgentState};
 use crate::events::AppEvent;
 use crate::layout::PaneId;
 #[cfg(test)]
-use crate::layout::{find_in_direction, NavDirection};
+use crate::layout::{NavDirection, find_in_direction};
 use crate::terminal::{EffectiveStateChange, TerminalStateMutation};
 use crate::workspace::WorkspaceGitStatus;
 
@@ -1473,6 +1473,13 @@ impl AppState {
                 })
                 .into_iter()
                 .collect(),
+            AppEvent::TestActivityObserved { pane_id, active } => self
+                .update_terminal_state(pane_id, |terminal| {
+                    terminal.running_test = active;
+                    None
+                })
+                .into_iter()
+                .collect(),
             AppEvent::StateChanged {
                 pane_id,
                 agent,
@@ -2396,10 +2403,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(0, 7, 37)]
         );
-        assert!(terminal
-            .viewport_link_regions(1, 0, url_byte_range)
-            .unwrap()
-            .is_empty());
+        assert!(
+            terminal
+                .viewport_link_regions(1, 0, url_byte_range)
+                .unwrap()
+                .is_empty()
+        );
         terminal.resize(20, 4, 0, 0).unwrap();
         assert_eq!(
             terminal
@@ -2417,17 +2426,21 @@ mod tests {
         ] {
             let mut terminal = crate::ghostty::Terminal::new(80, 4, 1024).unwrap();
             terminal.write(text.as_bytes());
-            assert!(terminal
-                .viewport_link_regions(0, 0, url_byte_range)
-                .unwrap()
-                .is_empty());
+            assert!(
+                terminal
+                    .viewport_link_regions(0, 0, url_byte_range)
+                    .unwrap()
+                    .is_empty()
+            );
         }
         let mut terminal = crate::ghostty::Terminal::new(80, 4, 1024 * 1024).unwrap();
         terminal.write(format!("https://example.com/{}", "a".repeat(9000)).as_bytes());
-        assert!(terminal
-            .viewport_link_regions(0, 0, url_byte_range)
-            .unwrap()
-            .is_empty());
+        assert!(
+            terminal
+                .viewport_link_regions(0, 0, url_byte_range)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2448,14 +2461,18 @@ mod tests {
                 "column {col}"
             );
         }
-        assert!(terminal
-            .viewport_link_regions(0, 0, url_byte_range)
-            .unwrap()
-            .is_empty());
-        assert!(terminal
-            .viewport_link_regions(25, 0, url_byte_range)
-            .unwrap()
-            .is_empty());
+        assert!(
+            terminal
+                .viewport_link_regions(0, 0, url_byte_range)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            terminal
+                .viewport_link_regions(25, 0, url_byte_range)
+                .unwrap()
+                .is_empty()
+        );
         terminal.resize(21, 1, 0, 0).unwrap();
         let regions = terminal
             .viewport_link_regions(1, 0, url_byte_range)
@@ -2484,10 +2501,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(0, 0, 19), (1, 0, 3)]
         );
-        assert!(terminal
-            .viewport_link_regions(19, 2, url_byte_range)
-            .unwrap()
-            .is_empty());
+        assert!(
+            terminal
+                .viewport_link_regions(19, 2, url_byte_range)
+                .unwrap()
+                .is_empty()
+        );
         let mut terminal = crate::ghostty::Terminal::new(20, 2, 1024).unwrap();
         terminal.write(b"https://example.com/abcdefghijklmnopqrstuv");
         assert_eq!(
@@ -2509,10 +2528,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(0, 0, 19), (1, 0, 19)]
         );
-        assert!(terminal
-            .viewport_link_regions(0, 2, url_byte_range)
-            .unwrap()
-            .is_empty());
+        assert!(
+            terminal
+                .viewport_link_regions(0, 2, url_byte_range)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

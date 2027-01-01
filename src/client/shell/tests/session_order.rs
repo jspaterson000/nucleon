@@ -130,8 +130,12 @@ rows = [["state_icon", "$session_title"], ["state_text", "$agent_icon"]]
     let mut shell = ClientShellConfig::from_config(&config);
     shell.agent_first_sidebar = true;
     shell.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
+    shell.sidebar_width = 48;
+    shell.sidebar_max_width = 60;
     state.config = shell;
+    state.sidebar_width = 48;
     let mut next = state.snapshot.as_deref().unwrap().clone();
+    next.agents[0].agent_status = AgentStatus::Working;
     next.agents[0].tokens.extend([
         ("agent_icon".into(), "\u{f5003}".into()),
         ("model".into(), "sonnet".into()),
@@ -155,11 +159,11 @@ rows = [["state_icon", "$session_title"], ["state_text", "$agent_icon"]]
         .iter()
         .position(|c| c.symbol == "\u{f5003}")
         .unwrap();
-    // Claude orange RGB(218, 119, 86) = 0xda7756.
+    // Active row keeps full Claude orange RGB(218, 119, 86) = 0xda7756.
     assert_eq!(row_cells[icon_pos].fg & 0xFF_FF_FF, 0xda_77_56);
-    // Model word "sonnet" starts 2 cells after the icon, tinted in soft Claude orange.
+    // Model word "sonnet" starts 2 cells after the icon, calmly blended into obsidian zinc.
     assert_eq!(row_cells[icon_pos + 2].symbol, "s");
-    assert_eq!(row_cells[icon_pos + 2].fg & 0xFF_FF_FF, 0xb3_62_47);
+    assert_eq!(row_cells[icon_pos + 2].fg & 0xFF_FF_FF, 0x9e_7a_73);
 }
 
 #[test]
@@ -402,7 +406,10 @@ rows = [["state_icon", "$session_title"], ["state_text", "$agent_icon"]]
     let mut shell = ClientShellConfig::from_config(&config);
     shell.agent_first_sidebar = true;
     shell.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
+    shell.sidebar_width = 48;
+    shell.sidebar_max_width = 60;
     state.config = shell;
+    state.sidebar_width = 48;
     let mut next = state.snapshot.as_deref().unwrap().clone();
     for (agent, icon) in next.agents.iter_mut().zip(["\u{f5005}", "\u{f5003}"]) {
         agent.tokens.push(("agent_icon".into(), icon.into()));
@@ -596,7 +603,10 @@ rows = [["state_icon", "$session_title"], ["state_text", "$agent_icon"]]
     let mut shell = ClientShellConfig::from_config(&config);
     shell.agent_first_sidebar = true;
     shell.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
+    shell.sidebar_width = 48;
+    shell.sidebar_max_width = 60;
     state.config = shell;
+    state.sidebar_width = 48;
     state.sidebar_width = 36;
     state.compose(110, 40).expect("initial frame");
 
@@ -620,9 +630,11 @@ rows = [["state_icon", "$session_title"], ["state_text", "$agent_icon"]]
     let add_idx = match state.overlay.as_ref() {
         Some(ClientShellOverlay::ContextMenu(menu)) => {
             let items = menu.items();
-            assert!(!items
-                .iter()
-                .any(|item| item.action == ClientContextMenuAction::AgentClearNote));
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| item.action == ClientContextMenuAction::AgentClearNote)
+            );
             items
                 .iter()
                 .position(|item| {
@@ -885,7 +897,10 @@ rows = [["state_icon", "$session_title"], ["state_text", "$agent_icon"]]
     let mut shell = ClientShellConfig::from_config(&config);
     shell.agent_first_sidebar = true;
     shell.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
+    shell.sidebar_width = 48;
+    shell.sidebar_max_width = 60;
     state.config = shell;
+    state.sidebar_width = 48;
     state.sidebar_width = 36;
 
     // Both focused and unfocused sessions keep their status line steady (no clearing on click).
@@ -924,7 +939,7 @@ rows = [["state_icon", "$session_title"], ["state_text", "$agent_icon"]]
         .iter()
         .map(|c| c.symbol.as_str())
         .collect();
-    assert!(line.starts_with("    Doing a prod release"), "{line:?}");
+    assert!(line.starts_with("    › Doing a prod release"), "{line:?}");
 
     // Hovering auto-focus shows floating "focus" card with the full untruncated text.
     mouse(
@@ -984,7 +999,7 @@ rows = [["state_icon", "$session_title"], ["state_text", "$agent_icon"]]
         .map(|c| c.symbol.as_str())
         .collect();
     assert!(
-        restored_line.starts_with("    Doing a prod release"),
+        restored_line.starts_with("    › Doing a prod release"),
         "{restored_line:?}"
     );
 }
@@ -1038,4 +1053,149 @@ fn clicking_and_leaving_a_done_session_holds_its_position_instead_of_teleporting
     state.triage.expire_seen_sort_hold();
     state.compose(100, 50).expect("settled after hold");
     assert_eq!(order(&state), ["session:k1", "session:k0"]);
+}
+
+#[test]
+fn working_and_testing_sessions_animate_spinner_and_idle_does_not_tick() {
+    let mut state = state_with_sessions(&["alpha", "beta"]);
+    let config: Config = toml::from_str(
+        r#"
+[theme]
+name = "obsidian"
+[ui.sidebar.agents]
+rows = [["state_icon", "$session_title"], ["state_text", "$agent_icon"]]
+"#,
+    )
+    .unwrap();
+    let mut shell = ClientShellConfig::from_config(&config);
+    shell.agent_first_sidebar = true;
+    shell.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
+    shell.sidebar_width = 48;
+    shell.sidebar_max_width = 60;
+    state.config = shell;
+    state.sidebar_width = 48;
+
+    // While all sessions are idle, tick_spinner does nothing (zero idle repaints).
+    let now = std::time::Instant::now();
+    assert!(!state.tick_spinner(now));
+
+    // Mark alpha as actively running tests and beta as working; spinner advances cleanly.
+    let mut next = state.snapshot.as_deref().unwrap().clone();
+    next.agents[0].agent_status = AgentStatus::Working;
+    next.agents[0]
+        .tokens
+        .push(("activity".into(), "testing".into()));
+    next.agents[0]
+        .tokens
+        .push(("branch".into(), "feat/bait-quarantine".into()));
+    next.agents[1].agent_status = AgentStatus::Working;
+    next.agents[1]
+        .tokens
+        .push(("folder".into(), "nucleonic".into()));
+    state.set_snapshot(Box::new(next));
+
+    let frame0 = state.compose(100, 50).expect("frame 0");
+    let lines0: Vec<String> = frame0
+        .cells
+        .chunks(frame0.width as usize)
+        .map(|row| row.iter().take(48).map(|c| c.symbol.as_str()).collect())
+        .collect();
+    let alpha_y = lines0.iter().position(|l| l.contains("alpha")).unwrap();
+    assert!(
+        lines0[alpha_y].contains('⠋'),
+        "expected initial braille spinner: {:?}",
+        lines0[alpha_y]
+    );
+    assert!(
+        lines0[alpha_y + 1].contains("testing"),
+        "expected testing state label: {:?}",
+        lines0[alpha_y + 1]
+    );
+    assert!(
+        lines0[alpha_y + 1].contains("bait-quarantine"),
+        "expected stripped branch context tag: {:?}",
+        lines0[alpha_y + 1]
+    );
+
+    assert!(state.tick_spinner(now));
+    assert!(!state.tick_spinner(now + std::time::Duration::from_millis(50)));
+    assert!(state.tick_spinner(now + std::time::Duration::from_millis(120)));
+
+    let frame2 = state.compose(100, 50).expect("frame 2");
+    let lines2: Vec<String> = frame2
+        .cells
+        .chunks(frame2.width as usize)
+        .map(|row| row.iter().take(48).map(|c| c.symbol.as_str()).collect())
+        .collect();
+    assert!(
+        lines2[alpha_y].contains('⠹'),
+        "expected advanced braille spinner frame 2: {:?}",
+        lines2[alpha_y]
+    );
+}
+
+#[test]
+fn agent_close_in_multi_tab_workspace_closes_only_that_session_tab() {
+    let mut state = state_with_sessions(&["alpha", "beta"]);
+    state.config.confirm_close = true;
+    // Place both agents in the SAME workspace ("ws_s0") on separate tabs.
+    let mut next = state.snapshot.as_deref().unwrap().clone();
+    next.tabs[2].workspace_id = "ws_s0".into();
+    next.agents[1].workspace_id = "ws_s0".into();
+    state.set_snapshot(Box::new(next));
+    state.compose(100, 50).expect("frame");
+
+    let alpha_rect = state
+        .hits
+        .endpoint_agents
+        .iter()
+        .find(|(_, _, pid)| pid == "pane_s0")
+        .unwrap()
+        .0;
+    mouse(
+        &mut state,
+        MouseEventKind::Down(MouseButton::Right),
+        alpha_rect.x + 2,
+        alpha_rect.y,
+    );
+    let close_idx = match &state.overlay {
+        Some(ClientShellOverlay::ContextMenu(menu)) => menu
+            .items()
+            .iter()
+            .position(|item| item.action == ClientContextMenuAction::AgentClose)
+            .expect("Close session menu item"),
+        other => panic!("expected context menu, got {other:?}"),
+    };
+    let mut out = ClientShellInput::default();
+    state.activate_context_menu_item(close_idx, &mut out);
+    match &state.overlay {
+        Some(ClientShellOverlay::ConfirmClose(confirm)) => {
+            assert_eq!(confirm.title, "Close session?");
+            assert!(
+                confirm.detail.contains("alpha") && confirm.detail.contains("stops processes"),
+                "{:?}",
+                confirm.detail
+            );
+            assert_eq!(
+                confirm.tab_target.as_ref().map(|t| t.tab_id.as_str()),
+                Some("tab_s0")
+            );
+        }
+        other => panic!("expected ConfirmClose overlay, got {other:?}"),
+    }
+
+    let mut confirmed = ClientShellInput::default();
+    state.accept_close_confirmation(&mut confirmed);
+    assert!(
+        confirmed.actions.iter().any(|action| matches!(
+            action,
+            ClientShellAction::Endpoint { request, .. }
+                if matches!(
+                    &request.method,
+                    crate::api::schema::Method::TabClose(target) if target.tab_id == "tab_s0"
+                )
+        )),
+        "expected TabClose for tab_s0 only, got {:?}",
+        confirmed.actions
+    );
 }

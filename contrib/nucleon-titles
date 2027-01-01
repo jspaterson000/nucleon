@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -1131,7 +1132,84 @@ def resolve_session_intel(
     return (locked_title or current_title), ""
 
 
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_MAX_SOCKET_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def _herdr_socket_path() -> Path | None:
+    if os.environ.get("HERDR_BIN_PATH") or os.environ.get("NUCLEON_BIN") or os.environ.get("NUCLEONIC_BIN"):
+        return None
+    explicit = (os.environ.get("HERDR_SOCKET_PATH") or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        return p if p.exists() else None
+    xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    cfg_dir = (Path(xdg).expanduser() if xdg else Path.home() / ".config") / "herdr"
+    session = (os.environ.get("HERDR_SESSION") or "").strip()
+    if session and session != "default":
+        if not _SAFE_SESSION_RE.match(session) or ".." in session:
+            return None
+        p = cfg_dir / "sessions" / session / "herdr.sock"
+    else:
+        p = cfg_dir / "herdr.sock"
+    return p if p.exists() else None
+
+
+def _socket_rpc(
+    method: str,
+    params: dict[str, Any],
+    timeout: float = 2.5,
+    *,
+    mutating: bool = False,
+) -> dict[str, Any] | None:
+    """Fast direct Unix-socket RPC (~1ms) with overall deadline, 16 MiB cap, and no double-send."""
+    sock_path = _herdr_socket_path()
+    if sock_path is None:
+        return None
+    deadline = time.monotonic() + max(0.1, timeout)
+    sent = False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(max(0.05, deadline - time.monotonic()))
+            sock.connect(str(sock_path))
+            payload = (
+                json.dumps({"id": f"titles:{os.getpid()}", "method": method, "params": params}) + "\n"
+            ).encode("utf-8")
+            sent = True
+            sock.sendall(payload)
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("socket response deadline exceeded")
+                sock.settimeout(remaining)
+                data = sock.recv(65536)
+                if not data:
+                    break
+                total += len(data)
+                if total > _MAX_SOCKET_RESPONSE_BYTES:
+                    raise ValueError("socket response exceeded size limit")
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+        raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not raw:
+            return {"error": {"code": "delivery_unknown"}} if (sent and mutating) else None
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return {"error": {"code": "delivery_unknown"}} if (sent and mutating) else None
+        return parsed
+    except (OSError, ValueError, TimeoutError):
+        if sent and mutating:
+            return {"error": {"code": "delivery_unknown"}}
+        return None
+
+
 def fetch_snapshot() -> dict[str, Any] | None:
+    sock_res = _socket_rpc("session.snapshot", {}, timeout=2.5)
+    if sock_res is not None and "error" not in sock_res:
+        return sock_res
     try:
         res = subprocess.run(
             [nucleon_bin(), "api", "snapshot"],
@@ -1176,6 +1254,21 @@ def extract_panes(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(result, dict) and isinstance(result.get("panes"), list):
         return [p for p in result["panes"] if isinstance(p, dict)]
     return []
+
+
+def extract_agents(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    """Prefer `snapshot.agents` (carries live `state_change_seq`), falling back to agent panes."""
+    result = snapshot.get("result") if isinstance(snapshot, dict) else None
+    inner = result.get("snapshot") if isinstance(result, dict) else None
+    if isinstance(inner, dict) and isinstance(inner.get("agents"), list):
+        agents = [a for a in inner["agents"] if isinstance(a, dict) and a.get("agent")]
+        if agents:
+            return agents
+    if isinstance(result, dict) and isinstance(result.get("agents"), list):
+        agents = [a for a in result["agents"] if isinstance(a, dict) and a.get("agent")]
+        if agents:
+            return agents
+    return [p for p in extract_panes(snapshot) if p.get("agent")]
 
 
 def sync_once(
@@ -1367,7 +1460,7 @@ def sync_once(
         last_sent.pop(stale_id, None)
         seen_retitle.pop(stale_id, None)
         sticky_titles.pop(stale_id, None)
-    agent_panes = [p for p in panes if p.get("agent")]
+    agent_panes = extract_agents(snapshot)
     all_pane_ids = {p["pane_id"] for p in panes if isinstance(p.get("pane_id"), str)}
     if _hold_boss_lock():
         _boss_tick(agent_panes, all_pane_ids)
@@ -1378,10 +1471,89 @@ _BOSS_WAKE_SEEN: dict[str, tuple[int, str]] = {}
 _BOSS_WOKEN_EVENTS: set[tuple[str, int, str]] = set()
 # Blocked panes: (state_change_seq, first seen, times the boss was told).
 _BLOCKED_SEEN: dict[str, tuple[int, float, int]] = {}
-BUSY_BOSS_GRACE_SECONDS = 10.0
-BLOCKED_REMIND_SECONDS = 180.0
+BUSY_BOSS_GRACE_SECONDS = 2.0
+BLOCKED_REMIND_SECONDS = 45.0
 BLOCKED_MAX_WAKES = 3
+BOSS_WATCH_ACTIVE_POLL_S = 0.4
+BOSS_WATCH_IDLE_POLL_S = 1.5
 _BOSS_LEDGER_CACHE: tuple[tuple[int, int] | None, dict[str, Any]] = (None, {})
+_ACTIVE_WAITS_CACHE: tuple[tuple[int, int] | None, dict[str, Any]] = (None, {})
+
+_TRUST_HINT_RE = re.compile(
+    r"(?i)(do\s+you\s+trust\s+the\s+contents|trust\s+this\s+(?:folder|directory|project|workspace)|yes,\s*i\s+trust|trust\s+hooks?|untrusted\s+hooks?|hooks\s+need\s+review)"
+)
+_SIGN_OFF_HINT_RE = re.compile(
+    r"(?i)(\b(?:founder|owner|human|user|manual|explicit|express|admin)\b[^.;]{0,40}\b(?:sign-?\s?off|approval|authori[sz]ation|consent)\b|\bcost\s+guard\b)"
+)
+_QUESTION_HINT_RE = re.compile(
+    r"(?i)(esc\s+skip|enter\s+to\s+submit\s+answer|enter\s+to\s+submit\s+all|review\s+your\s+answers|choose\s+an?\s+option|select\s+an?\s+option)"
+)
+_PERM_HINT_RE = re.compile(
+    r"(?i)(run\s+this\s+command\?|allow\s+command\?|do\s+you\s+want\s+to\s+(?:proceed|allow|run|make\s+this\s+edit)|would\s+you\s+like\s+to\s+(?:run|proceed)|permission\s+required|allow\s+once|bash\s+command)"
+)
+
+
+def _boss_actively_waiting_on(boss_id: str, pid: str) -> bool:
+    """True if `boss_id` is already inside wait_for_pane/orch_wait_workers/read_blocker for `pid`."""
+    global _ACTIVE_WAITS_CACHE
+    path = _orch_root() / "active-waits.json"
+    stamp = _stamp(path)
+    if stamp is None:
+        _ACTIVE_WAITS_CACHE = (None, {})
+        return False
+    if stamp != _ACTIVE_WAITS_CACHE[0]:
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            _ACTIVE_WAITS_CACHE = (stamp, loaded if isinstance(loaded, dict) else {})
+        except (OSError, ValueError):
+            _ACTIVE_WAITS_CACHE = (stamp, {})
+    rec = _ACTIVE_WAITS_CACHE[1].get(pid)
+    return (
+        isinstance(rec, dict)
+        and rec.get("boss") == boss_id
+        and float(rec.get("expires_at") or 0) > time.time()
+    )
+
+
+def _peek_blocker_kind(pid: str, user_picked_boss: bool) -> tuple[str, bool]:
+    """Return trusted fixed-enum (kind, needs_impact_check) via fast socket peek.
+    Never returns raw untrusted screen text (prevents prompt injection via PTY wakes).
+    """
+    res = _socket_rpc("pane.read", {"pane_id": pid, "source": "detection", "lines": 35}, timeout=0.6)
+    if not res or "error" in res:
+        return "prompt", False
+    text = str(((res.get("result") or {}).get("read") or {}).get("text") or "")
+    if not text.strip():
+        return "prompt", False
+    if _TRUST_HINT_RE.search(text):
+        return "trust", False
+    needs_impact = bool(user_picked_boss and _SIGN_OFF_HINT_RE.search(text))
+    if _PERM_HINT_RE.search(text):
+        return "permission", needs_impact
+    if _QUESTION_HINT_RE.search(text):
+        return "question", needs_impact
+    return "prompt", needs_impact
+
+
+def _boss_has_mcp_configured(agent_kind: str) -> bool:
+    home = Path.home()
+    kind = agent_kind.lower()
+    if kind in ("agy", "antigravity"):
+        p = home / ".gemini" / "config" / "mcp_config.json"
+    elif kind == "claude":
+        p = home / ".claude.json"
+    elif kind == "codex":
+        p = home / ".codex" / "config.toml"
+    elif kind == "opencode":
+        p = home / ".config" / "opencode" / "opencode.jsonc"
+        if not p.is_file():
+            p = home / ".config" / "opencode" / "opencode.json"
+    else:
+        return False
+    try:
+        return p.is_file() and "nucleon" in p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
 
 
 def _orch_root() -> Path:
@@ -1483,7 +1655,27 @@ def _is_restricted_agent(rec: dict[str, Any]) -> bool:
     return False
 
 
+_LAST_WAKE_DELIVERY_UNKNOWN = False
+
+
+def _is_delivery_unknown(res: Any) -> bool:
+    if not isinstance(res, dict):
+        return False
+    if res.get("delivery_unknown"):
+        return True
+    err = res.get("error")
+    return isinstance(err, dict) and err.get("code") == "delivery_unknown"
+
+
 def _send_boss_wake(boss_id: str, nudge: str) -> bool:
+    global _LAST_WAKE_DELIVERY_UNKNOWN
+    _LAST_WAKE_DELIVERY_UNKNOWN = False
+    sock_res = _socket_rpc("agent.prompt", {"target": boss_id, "text": nudge}, timeout=3.0, mutating=True)
+    if sock_res is not None:
+        if _is_delivery_unknown(sock_res):
+            _LAST_WAKE_DELIVERY_UNKNOWN = True
+            return False
+        return "error" not in sock_res
     try:
         proc = subprocess.run(
             [nucleon_bin(), "agent", "prompt", boss_id, nudge],
@@ -1629,11 +1821,13 @@ def _wake_idle_bosses(agents: list[dict[str, Any]], live_pane_ids: set[str] | No
                 f"[Nucleon worker {sid} · closed] Worker pane exited or closed before completing its goal. "
                 f"Check remaining work and decide whether to respawn, finish yourself, or close the goal."
             )
-            # Record the death only after the boss was told, so a failed send is retried.
-            if _send_boss_wake(boss_id, nudge):
-                _update_boss_ledger(_mark_dead)
+            # Record the death after confirmed or delivery-unknown wake so slow sockets never spam.
+            sent = _send_boss_wake(boss_id, nudge)
+            if sent or _LAST_WAKE_DELIVERY_UNKNOWN:
                 _BOSS_WOKEN_EVENTS.add(event_key)
-                woken.append((boss_id, nudge))
+                if sent:
+                    _update_boss_ledger(_mark_dead)
+                    woken.append((boss_id, nudge))
 
     for stale in set(_BOSS_WAKE_SEEN) - set(by_id):
         _BOSS_WAKE_SEEN.pop(stale, None)
@@ -1662,6 +1856,8 @@ def _wake_idle_bosses(agents: list[dict[str, Any]], live_pane_ids: set[str] | No
         # A blocked pane wakes its boss even when the boss is working: timers and background
         # tasks count as working, and both Claude and Antigravity queue a message mid-turn.
         if status == "blocked" and g_state not in ("needs_user", "paused"):
+            if _boss_actively_waiting_on(boss_id, pid):
+                continue
             now = time.monotonic()
             seen = _BLOCKED_SEEN.get(pid)
             if seen is None or seen[0] != seq:
@@ -1673,18 +1869,54 @@ def _wake_idle_bosses(agents: list[dict[str, Any]], live_pane_ids: set[str] | No
             )
             if boss_status == "blocked" or seen[2] >= BLOCKED_MAX_WAKES or now < due:
                 continue
-            tool = Path(__file__).resolve().parent / "nucleon-mcp"
-            nudge = (
-                f"[Nucleon worker {pid} · blocked] Waiting on a prompt. "
-                f"Call read_blocker('{pid}') to inspect and approve_once/deny/answer if safe, "
-                f"or escalate_to_user if reserved. If you do not have those tools, run: "
-                f"{tool} --call read_blocker '{{\"pane_id\":\"{pid}\"}}' and then "
-                f"{tool} --call respond_to_blocker '{{\"pane_id\":\"{pid}\",\"prompt_hash\":\"<hash>\","
-                f"\"choice\":\"approve_once\",\"reason\":\"<why it is safe>\"}}'"
+            user_picked = any(
+                isinstance(b, dict)
+                and b.get("pane_id") == boss_id
+                and b.get("set_by") in ("menu", "split_steer", "split_worker")
+                for b in boss_by_tab.values()
             )
-            if _send_boss_wake(boss_id, nudge):
+            kind, needs_impact = _peek_blocker_kind(pid, user_picked)
+            tag_parts = ["blocked", kind]
+            if needs_impact:
+                tag_parts.append("impact-check")
+            tag = " · ".join(tag_parts)
+            if kind == "trust":
+                action_guide = (
+                    f"Call read_blocker('{pid}'), then escalate_to_user (trust prompts stay with the user)."
+                )
+            elif kind == "question":
+                action_guide = (
+                    f"Call read_blocker('{pid}'), read the full prompt, then respond_to_blocker(pane_id='{pid}', "
+                    f"prompt_hash=..., choice='answer'|'escalate_to_user', answer=..., reason=<1 short line>) "
+                    f"only if safe and settled, or escalate_to_user if reserved/uncertain."
+                )
+            elif needs_impact:
+                action_guide = (
+                    f"Call read_blocker('{pid}'), read the whole command and weigh security/cost/customers, then "
+                    f"respond_to_blocker(pane_id='{pid}', prompt_hash=..., choice='approve_once'|'deny'|'escalate_to_user', "
+                    f"impact={{security,cost,customers}}, reason=<1 short line>) only if safe, or escalate_to_user if reserved/uncertain."
+                )
+            else:
+                action_guide = (
+                    f"Call read_blocker('{pid}'), read the whole command, and respond_to_blocker(pane_id='{pid}', "
+                    f"prompt_hash=..., choice='approve_once'|'deny'|'escalate_to_user', reason=<1 short line>) "
+                    f"only if safe, or escalate_to_user if reserved/uncertain. Keep your closing note brief."
+                )
+            boss_agent = str(boss_rec.get("agent") or "")
+            if _boss_has_mcp_configured(boss_agent):
+                nudge = f"[Nucleon worker {pid} · {tag}] {action_guide}"
+            else:
+                tool = Path(__file__).resolve().parent / "nucleon-mcp"
+                nudge = (
+                    f"[Nucleon worker {pid} · {tag}] {action_guide} "
+                    f"(CLI fallback: {tool} --call read_blocker '{{\"pane_id\":\"{pid}\"}}')"
+                )
+            sent = _send_boss_wake(boss_id, nudge)
+            if sent or _LAST_WAKE_DELIVERY_UNKNOWN:
+                # Count delivery_unknown against the cooldown & wake cap so slow sockets cannot spam.
                 _BLOCKED_SEEN[pid] = (seq, seen[1], seen[2] + 1)
-                woken.append((boss_id, nudge))
+                if sent:
+                    woken.append((boss_id, nudge))
             continue
         if boss_status not in ("idle", "done"):
             continue
@@ -1695,18 +1927,19 @@ def _wake_idle_bosses(agents: list[dict[str, Any]], live_pane_ids: set[str] | No
             if ev_key not in _BOSS_WOKEN_EVENTS:
                 detail = " ".join(str(g_rec.get("reason") or g_rec.get("goal") or g_state).split())[:200]
                 nudge = f"[Nucleon worker {pid} · {g_state}] {detail}"
-                if _send_boss_wake(boss_id, nudge):
+                sent = _send_boss_wake(boss_id, nudge)
+                if sent or _LAST_WAKE_DELIVERY_UNKNOWN:
                     _BOSS_WOKEN_EVENTS.add(ev_key)
+                    if sent:
+                        def _mark_notified(data: dict[str, Any], target_id: str = pid, st: str = g_state):
+                            g = (data.get("goals") or {}).get(target_id)
+                            if isinstance(g, dict) and g.get("notified_boss_state") != st:
+                                g["notified_boss_state"] = st
+                                return None, True
+                            return None, False
 
-                    def _mark_notified(data: dict[str, Any], target_id: str = pid, st: str = g_state):
-                        g = (data.get("goals") or {}).get(target_id)
-                        if isinstance(g, dict) and g.get("notified_boss_state") != st:
-                            g["notified_boss_state"] = st
-                            return None, True
-                        return None, False
-
-                    _update_boss_ledger(_mark_notified)
-                    woken.append((boss_id, nudge))
+                        _update_boss_ledger(_mark_notified)
+                        woken.append((boss_id, nudge))
             continue
 
         # Standard working -> idle transition on a worker/steered pane without an open goal.
@@ -1717,9 +1950,11 @@ def _wake_idle_bosses(agents: list[dict[str, Any]], live_pane_ids: set[str] | No
                     f"[Nucleon worker {pid} · finished] Worker returned to idle. "
                     f"Call read_pane('{pid}') to inspect its result."
                 )
-                if _send_boss_wake(boss_id, nudge):
+                sent = _send_boss_wake(boss_id, nudge)
+                if sent or _LAST_WAKE_DELIVERY_UNKNOWN:
                     _BOSS_WOKEN_EVENTS.add(ev_key)
-                    woken.append((boss_id, nudge))
+                    if sent:
+                        woken.append((boss_id, nudge))
 
     return woken
 
@@ -1870,9 +2105,11 @@ def _nudge_stalled_goals(by_id: dict[str, dict[str, Any]], ledger: dict[str, Any
                 f"Open Nucleon goal {label}. Keep working and verify it, then call goal_close(status='done'), "
                 f"or goal_close(status='needs_user') if only the user can unblock it."
             )
-        if _send_boss_wake(target, nudge) or target == pid:
+        wake_ok = _send_boss_wake(target, nudge)
+        if wake_ok or _LAST_WAKE_DELIVERY_UNKNOWN or target == pid:
             _STALL_SEEN[pid] = (seq, seen[1], True)
-            sent.append((target, nudge))
+            if wake_ok or target == pid:
+                sent.append((target, nudge))
     return sent
 
 
@@ -1893,27 +2130,108 @@ def _boss_work_exists(live_pane_ids: set[str]) -> bool:
     )
 
 
+def _boss_has_active_work(agents: list[dict[str, Any]], live_pane_ids: set[str]) -> bool:
+    """True when any watched boss tab or open goal has active/working/blocked activity."""
+    ledger = _load_boss_ledger_cached()
+    bosses = ledger.get("boss_by_tab") if isinstance(ledger.get("boss_by_tab"), dict) else {}
+    goals = ledger.get("goals") if isinstance(ledger.get("goals"), dict) else {}
+    live_boss_tabs = {
+        tid
+        for tid, b in bosses.items()
+        if isinstance(b, dict) and b.get("pane_id") in live_pane_ids
+    }
+    for a in agents:
+        st = str(a.get("agent_status") or "").lower()
+        if st not in ("working", "blocked"):
+            continue
+        pid = str(a.get("pane_id") or "")
+        tid = str(a.get("tab_id") or "")
+        if tid in live_boss_tabs:
+            return True
+        g = goals.get(pid)
+        if isinstance(g, dict) and g.get("state") == "open":
+            return True
+    return False
+
+
+def _spawn_dedicated_boss_watcher() -> None:
+    """Ensure the fast 0.4s `--watch-bosses` process is running (double-forked under PID 1, clean env)."""
+    import fcntl
+
+    root = _orch_root()
+    if not (root / "ledger.json").is_file():
+        return
+    try:
+        with (root / "boss-watch.lock").open("a+", encoding="utf-8") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # already running
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("HERDR_BIN_PATH", "NUCLEON_BIN", "NUCLEONIC_BIN")
+    }
+    try:
+        subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--watch-bosses", "--daemonize"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=str(Path.home()),
+            env=env,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _daemonize_watch_bosses() -> int:
+    """Spawn detached `--watch-bosses` child and exit immediately so PID 1 adopts it."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("HERDR_BIN_PATH", "NUCLEON_BIN", "NUCLEONIC_BIN")
+    }
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--watch-bosses"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            cwd=str(Path.home()),
+            env=env,
+        )
+    except OSError:
+        return 1
+    return 0
+
+
 def watch_bosses(once: bool = False) -> int:
-    """Wake bosses without the title features. Exits when there is nothing to watch."""
+    """Wake bosses rapidly (0.4s active / 1.5s idle) without title overhead. Exits when idle."""
     if not _hold_boss_lock():
         return 0
     script = Path(__file__).resolve()
     script_stamp = _stamp(script)
     last_needed = time.monotonic()
     while True:
+        active_work = False
         snapshot = fetch_snapshot()
         if snapshot:
             panes = extract_panes(snapshot)
+            agents = extract_agents(snapshot)
             live = {p["pane_id"] for p in panes if isinstance(p.get("pane_id"), str)}
             if _boss_work_exists(live):
                 last_needed = time.monotonic()
-            _boss_tick([p for p in panes if p.get("agent")], live)
+                active_work = _boss_has_active_work(agents, live)
+            _boss_tick(agents, live)
         if once or time.monotonic() - last_needed > BOSS_WATCH_IDLE_EXIT_S:
             return 0
         stamp = _stamp(script)
         if stamp and stamp != script_stamp:
             os.execv(sys.executable, [sys.executable, str(script), "--watch-bosses"])
-        time.sleep(POLL_SECONDS)
+        time.sleep(BOSS_WATCH_ACTIVE_POLL_S if active_work else BOSS_WATCH_IDLE_POLL_S)
 
 
 def _stamp(path: Path) -> tuple[int, int] | None:
@@ -1956,6 +2274,8 @@ def ensure_running() -> int:
 def main(argv: list[str]) -> int:
     if "--ensure" in argv:
         return ensure_running()
+    if "--watch-bosses" in argv and "--daemonize" in argv:
+        return _daemonize_watch_bosses()
     if "--wake-bosses-once" in argv or "--watch-bosses" in argv:
         return watch_bosses(once="--wake-bosses-once" in argv)
     once = "--once" in argv
@@ -1974,6 +2294,8 @@ def main(argv: list[str]) -> int:
 
     while True:
         now = time.monotonic()
+        if not once:
+            _spawn_dedicated_boss_watcher()
         # In zero-LLM mode, keep heuristic session titles refreshed via nucleonic-name.
         if (
             namer

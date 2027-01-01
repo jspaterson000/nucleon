@@ -322,6 +322,27 @@ pub(super) fn aggregate_agent_rows_triaged<'a>(
                 std::cmp::Reverse(row.recency),
             )
         });
+        // While stepping with Option+Up/Down, preserve the frozen relative order of
+        // already-listed sessions so transient focus/redraw status changes never jump
+        // rows out from under the cursor.
+        if rows
+            .iter()
+            .any(|row| triage.nav_frozen_position(row.endpoint.endpoint_id, &row.agent.pane_id).is_some())
+        {
+            rows.sort_by_key(|row| {
+                let entry = triage.resolve(row.endpoint.endpoint_id, row.agent);
+                let members =
+                    super::tab_sessions::members(row.endpoint.snapshot, &row.agent.pane_id, merge);
+                let state = triage
+                    .session_state(row.endpoint.endpoint_id, &members)
+                    .unwrap_or_else(|| triage.row_state(row.endpoint.endpoint_id, row.agent));
+                let lane = super::triage::TriageState::display_lane(&entry, state.status);
+                match triage.nav_frozen_position(row.endpoint.endpoint_id, &row.agent.pane_id) {
+                    Some(pos) => (lane, 0u8, pos),
+                    None => (lane, 1u8, usize::MAX),
+                }
+            });
+        }
     }
     rows
 }

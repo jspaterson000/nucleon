@@ -188,6 +188,18 @@ impl Usage {
         self.refresh_now();
     }
 
+    pub(super) fn show_claude_account_tags(&self) -> bool {
+        let visible_claude = resolve_rows(self, false)
+            .into_iter()
+            .filter(|r| r.provider_id == "claude")
+            .count();
+        if visible_claude > 1 {
+            return true;
+        }
+        // When usage is disabled in unit tests with no hidden accounts, keep explicit tokens.
+        !self.enabled && self.accounts.hidden.is_empty()
+    }
+
     pub(super) fn row_meta(&self, row_idx: usize) -> Option<UsageAccountMeta> {
         let custom_pua = use_custom_pua_icons();
         resolve_rows(self, custom_pua)
@@ -546,6 +558,28 @@ fn resolve_rows<'a>(usage: &'a Usage, custom_pua: bool) -> Vec<AccountRow<'a>> {
             custom_pua,
         );
     }
+    // Drop redundant auto-generated "1" / "2" tag when only a single Claude account is visible
+    // (unless the user explicitly assigned a custom override tag for that key).
+    let visible_claude = rows.iter().filter(|r| r.provider_id == "claude").count();
+    if visible_claude <= 1 {
+        for row in &mut rows {
+            if row.provider_id == "claude" {
+                let has_explicit_tag = usage
+                    .accounts
+                    .override_for(&row.key)
+                    .and_then(|ov| ov.tag.as_deref())
+                    .is_some_and(|t| !t.trim().is_empty());
+                if !has_explicit_tag
+                    && row
+                        .tag
+                        .as_ref()
+                        .is_some_and(|(t, _)| matches!(t.as_str(), "1" | "2"))
+                {
+                    row.tag = None;
+                }
+            }
+        }
+    }
     rows
 }
 
@@ -672,7 +706,7 @@ pub(super) fn render(
         .and_then(|row| row.provider)
         .and_then(|provider| pacing_hover_label(provider, usage.now, palette));
     if let Some((text, style)) = hovered_info {
-        let hover_bg = ratatui::style::Color::Rgb(16, 16, 18);
+        let hover_bg = ratatui::style::Color::Rgb(14, 14, 18);
         buffer.set_style(
             Rect::new(panel.x, panel.y, panel.width, 1),
             Style::default().bg(hover_bg),
@@ -724,10 +758,28 @@ pub(super) fn render(
             }
         }
         if !rows.is_empty() {
-            if show_5h_col {
+            let header_start = if show_5h_col {
+                w5_x + w5_w - 3
+            } else {
+                w7_x + w7_w - 3
+            };
+            let header_end = panel.right();
+            if header_end > header_start {
+                put_text(
+                    buffer,
+                    header_start,
+                    panel.y,
+                    header_end - header_start,
+                    &" ".repeat((header_end - header_start) as usize),
+                    dim,
+                );
+            }
+            if show_5h_col && w5_x + w5_w >= 2 {
                 put_text(buffer, w5_x + w5_w - 2, panel.y, 2, "5h", dim);
             }
-            put_text(buffer, w7_x + w7_w - 2, panel.y, 2, "7d", dim);
+            if w7_x + w7_w >= 2 {
+                put_text(buffer, w7_x + w7_w - 2, panel.y, 2, "7d", dim);
+            }
             put_text(buffer, reset_x, panel.y, reset_w, "reset", dim);
         }
     }
@@ -759,7 +811,7 @@ pub(super) fn render(
             hits.usage_rows.push((row_rect, row_idx));
         }
         let is_hovered = hovered_row == Some(row_idx);
-        let row_bg = is_hovered.then_some(ratatui::style::Color::Rgb(18, 18, 20));
+        let row_bg = is_hovered.then_some(ratatui::style::Color::Rgb(14, 14, 18));
         if let Some(bg) = row_bg {
             buffer.set_style(row_rect, Style::default().bg(bg));
         }
@@ -1378,9 +1430,11 @@ mod tests {
             "deepseek added: {}",
             lines[2]
         );
-        assert!(lines
-            .iter()
-            .all(|l| !l.contains("91%") && !l.contains("40%")));
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.contains("91%") && !l.contains("40%"))
+        );
 
         // Hiding the remaining rows still keeps a discoverable header + hint row.
         usage.accounts.hide("codex");

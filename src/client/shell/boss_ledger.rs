@@ -25,7 +25,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::api::schema::AgentStatus;
 use crate::app::state::Palette;
 use crate::protocol::{
-    color_to_u32, modifier_to_u16, ClientShellAgent, ClientShellSnapshot, FrameData,
+    ClientShellAgent, ClientShellSnapshot, FrameData, color_to_u32, modifier_to_u16,
 };
 
 use super::state::ClientShellState;
@@ -444,6 +444,7 @@ impl BossLedgerCache {
         if let Some(snap) = snapshot {
             self.reconcile(snap);
         }
+        ensure_boss_watcher_running();
         previous_boss
     }
 
@@ -479,6 +480,7 @@ impl BossLedgerCache {
         if let Some(snap) = snapshot {
             self.reconcile(snap);
         }
+        ensure_boss_watcher_running();
     }
 
     /// Split picker in "steer" mode: new pane becomes boss and origin pane becomes steered,
@@ -523,6 +525,7 @@ impl BossLedgerCache {
         if let Some(snap) = snapshot {
             self.reconcile(snap);
         }
+        ensure_boss_watcher_running();
         Ok(())
     }
 
@@ -573,6 +576,7 @@ impl BossLedgerCache {
         if let Some(snap) = snapshot {
             self.reconcile(snap);
         }
+        ensure_boss_watcher_running();
     }
 
     /// Pause an active goal (triggered by Esc/Ctrl+C in pane or sidebar "Stop goal").
@@ -726,6 +730,49 @@ fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// Start the detached sub-second `--watch-bosses` helper whenever the user sets an
+/// orchestrator from the Nucleon UI so idle bosses wake immediately on worker prompts.
+#[cfg(not(test))]
+fn ensure_boss_watcher_running() {
+    let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let script = PathBuf::from(home).join(".local/bin/nucleon-titles");
+    if !script.is_file() {
+        return;
+    }
+    let mut cmd = std::process::Command::new(&script);
+    cmd.arg("--watch-bosses")
+        .arg("--daemonize")
+        .env_remove("HERDR_BIN_PATH")
+        .env_remove("NUCLEON_BIN")
+        .env_remove("NUCLEONIC_BIN")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe and detaches the watcher into its own session.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("nucleon-boss-watch-reaper".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
+#[cfg(test)]
+fn ensure_boss_watcher_running() {}
+
 fn format_utc_hhmm(ts: i64) -> String {
     let secs = ts.rem_euclid(86_400);
     let hours = secs / 3_600;
@@ -847,23 +894,26 @@ impl ClientShellState {
         self.boss_ledger.tick(now, snapshot)
     }
 
-    /// True when the focused tab has a role to show and its top panes have no border for it.
+    /// True when any live pane in this session has a role to show and lacks an
+    /// outer border row for it. Keeping this steady across tabs avoids sending a
+    /// 1-row `SIGWINCH` resize to every live pane whenever switching into or out
+    /// of an orchestrator split tab.
     pub(super) fn role_bar_needed(&self, snapshot: &ClientShellSnapshot) -> bool {
         if self.boss_ledger.is_empty() {
             return false;
         }
-        let Some(tab_id) = snapshot.focused_tab_id.as_deref() else {
-            return false;
-        };
-        let mut pane_count = 0usize;
-        let mut has_role = false;
-        for pane in snapshot.panes.iter().filter(|pane| pane.tab_id == tab_id) {
-            pane_count += 1;
-            has_role |= self.boss_ledger.badge_for(&pane.pane_id).is_some();
+        let mut pane_counts: HashMap<&str, usize> = HashMap::new();
+        for pane in &snapshot.panes {
+            *pane_counts.entry(pane.tab_id.as_str()).or_default() += 1;
         }
-        has_role
-            && !(self.config.pane_outer_borders
+        snapshot.panes.iter().any(|pane| {
+            if self.boss_ledger.badge_for(&pane.pane_id).is_none() {
+                return false;
+            }
+            let pane_count = pane_counts.get(pane.tab_id.as_str()).copied().unwrap_or(1);
+            !(self.config.pane_outer_borders
                 && self.config.pane_borders.shows_borders(pane_count > 1))
+        })
     }
 
     /// Update the role row. Returns true when the server needs the new pane size.
@@ -880,6 +930,14 @@ impl ClientShellState {
     /// Write each top pane's role tag in the reserved row, lined up with that pane's text.
     pub(super) fn render_role_bar(&self, frame: &mut FrameData, bar: Rect) {
         if bar.is_empty() || bar.y >= frame.height {
+            return;
+        }
+        if !self
+            .hits
+            .panes
+            .iter()
+            .any(|hit| !hit.popup && self.boss_ledger.badge_for(&hit.pane_id).is_some())
+        {
             return;
         }
         let palette = &self.config.palette;
@@ -1425,6 +1483,22 @@ mod tests {
         );
         assert_eq!(shell.surface_size(120, 30).rows, full - 1);
 
+        // Switching to a sibling tab without roles keeps the 1-row role bar steady
+        // so moving across split/orchestrator tabs never fires SIGWINCH on every pane.
+        let mut other_tab = snap.clone();
+        other_tab.focused_tab_id = Some("t2".into());
+        let mut sibling_pane = other_tab.panes[0].clone();
+        sibling_pane.pane_id = "w1:p3".into();
+        sibling_pane.tab_id = "t2".into();
+        other_tab.panes.push(sibling_pane);
+        shell.snapshot = Some(Box::new(other_tab));
+        assert!(
+            !shell.tick_role_bar(),
+            "switching to another tab must not toggle surface height and trigger SIGWINCH"
+        );
+        assert_eq!(shell.surface_size(120, 30).rows, full - 1);
+        shell.snapshot = Some(Box::new(snap.clone()));
+
         let mut frame = make_border_frame(84, 6, Rect::new(0, 5, 84, 1), None);
         frame.cells[84 + 42].symbol = "│".into();
         shell.hits.panes = vec![
@@ -1458,7 +1532,7 @@ mod tests {
             ("w1:p2", "t1", "agy", AgentStatus::Idle),
             ("w1:p3", "t1", "deepseek", AgentStatus::Idle),
         ])));
-        let mut pick = |shell: &mut ClientShellState, pane: &str, label: &str, action: Action| {
+        let pick = |shell: &mut ClientShellState, pane: &str, label: &str, action: Action| {
             shell.open_pane_context_menu(pane.to_owned(), 1, 1);
             let Some(super::super::state::ClientShellOverlay::ContextMenu(menu)) = &shell.overlay
             else {
@@ -1624,9 +1698,11 @@ mod tests {
             .set_boss_from_split_steer("t1", "w1:p1", "w1:p2", &live, Some(&snap))
             .unwrap();
         // Second split-steer attempt while w1:p1 is alive MUST fail
-        assert!(cache
-            .set_boss_from_split_steer("t1", "w1:p2", "w1:p1", &live, Some(&snap))
-            .is_err());
+        assert!(
+            cache
+                .set_boss_from_split_steer("t1", "w1:p2", "w1:p1", &live, Some(&snap))
+                .is_err()
+        );
         // Sidebar user menu CAN move boss to w1:p2
         let moved_from = cache.set_boss_by_user("t1", "w1:p2", Some(&snap));
         assert_eq!(moved_from.as_deref(), Some("w1:p1"));

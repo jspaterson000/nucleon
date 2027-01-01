@@ -122,7 +122,7 @@ pub(crate) fn render_global_menu(
         .min(screen.right().saturating_sub(width));
     let y = launcher.y.saturating_sub(height).max(screen.y);
     let rect = Rect::new(x, y, width, height);
-    let inner = panel(buffer, rect, palette.accent, palette.panel_bg)?;
+    let inner = panel(buffer, rect, palette.surface1, palette.panel_bg)?;
     let mut rows = Vec::new();
     for (index, (label, action)) in items.iter().enumerate() {
         let row_y = inner.y.saturating_add(index as u16);
@@ -192,8 +192,8 @@ pub(crate) fn render_context_menu(
         .max(if footer.is_empty() { 0 } else { 16 });
     let width = max_item_width
         .max(max_footer_width.min(44))
-        .saturating_add(4)
-        .max(14)
+        .saturating_add(5)
+        .max(16)
         .min(screen.width.max(1));
     let footer_rows = if footer.is_empty() {
         0u16
@@ -214,7 +214,7 @@ pub(crate) fn render_context_menu(
             .saturating_add(screen.height.saturating_sub(height)),
     );
     let rect = Rect::new(x, y, width, height);
-    let inner = panel(buffer, rect, palette.accent, palette.panel_bg)?;
+    let inner = panel(buffer, rect, palette.surface1, palette.panel_bg)?;
     let mut rows = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let row_y = inner.y.saturating_add(index as u16);
@@ -223,22 +223,46 @@ pub(crate) fn render_context_menu(
         }
         let row = Rect::new(inner.x, row_y, inner.width, 1);
         let highlighted = index == menu.highlighted;
+        let destructive = matches!(
+            item.action,
+            ClientContextMenuAction::Close
+                | ClientContextMenuAction::ClosePane
+                | ClientContextMenuAction::AgentClose
+                | ClientContextMenuAction::RemoveWorktree
+                | ClientContextMenuAction::AgentRemoveWorktree
+                | ClientContextMenuAction::UsageRemoveAccount
+        );
         let style = if highlighted {
             Style::default()
                 .fg(panel_contrast_fg(palette))
-                .bg(palette.accent)
+                .bg(if destructive {
+                    palette.red
+                } else {
+                    palette.accent
+                })
                 .add_modifier(Modifier::BOLD)
+        } else if destructive {
+            Style::default().fg(palette.red).bg(palette.panel_bg)
         } else {
             Style::default().fg(palette.text).bg(palette.panel_bg)
         };
         buffer.set_style(row, style);
-        put_text(buffer, row.x, row.y, row.width, item.label, style);
+        put_text(
+            buffer,
+            row.x,
+            row.y,
+            row.width,
+            &format!(" {}", item.label),
+            style,
+        );
         rows.push((row, index));
     }
     if !footer.is_empty() {
         let mut row_y = inner.y.saturating_add(items.len() as u16);
         if row_y < inner.bottom() {
-            let div_style = Style::default().fg(palette.overlay0).bg(palette.panel_bg);
+            let div_style = Style::default()
+                .fg(palette.surface_dim)
+                .bg(palette.panel_bg);
             let divider = "─".repeat(usize::from(inner.width));
             put_text(buffer, inner.x, row_y, inner.width, &divider, div_style);
             row_y = row_y.saturating_add(1);
@@ -253,7 +277,7 @@ pub(crate) fn render_context_menu(
                 inner.x,
                 row_y,
                 inner.width,
-                "Recent approvals",
+                " Recent approvals",
                 hdr_style,
             );
             row_y = row_y.saturating_add(1);
@@ -263,7 +287,14 @@ pub(crate) fn render_context_menu(
             if row_y >= inner.bottom() {
                 break;
             }
-            put_text(buffer, inner.x, row_y, inner.width, line, info_style);
+            put_text(
+                buffer,
+                inner.x,
+                row_y,
+                inner.width,
+                &format!(" {line}"),
+                info_style,
+            );
             row_y = row_y.saturating_add(1);
         }
     }
@@ -1379,7 +1410,7 @@ fn render_confirm_close_overlay(
     c: &ClientConfirmCloseOverlay,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let q = popup(b.area, 64, 6)?;
+    let q = popup(b.area, 72, 6)?;
     let i = panel(b, q, p.red, p.panel_bg)?;
     put_text(
         b,

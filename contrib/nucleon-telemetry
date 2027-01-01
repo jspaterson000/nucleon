@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -23,7 +24,13 @@ import time
 import tty
 
 DB_PATH = Path.home() / '.local/share/herdr/usage.db'
+OPENCODE_DB_PATH = Path.home() / '.local/share/opencode/opencode.db'
 _XDG_CACHE = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache')))
+_XDG_CONFIG = Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config')))
+USAGE_ACCOUNTS_PATHS = [
+    _XDG_CONFIG / 'nucleon/usage-accounts.json',
+    _XDG_CONFIG / 'nucleonic/usage-accounts.json',
+]
 CACHE_DIRS = [
     Path(
         os.environ.get('NUCLEON_USAGE_CACHE_DIR')
@@ -41,39 +48,54 @@ _CUSTOM = (
     sys.platform == 'darwin'
     and (Path.home() / 'Library/Fonts/HerdrSidebarLogosLarge-Regular.ttf').is_file()
 )
+)
 ICON_CLAUDE = '\U000f5003' if _CUSTOM else '◆'
 ICON_CODEX = '\U000f5002' if _CUSTOM else '◇'
 ICON_AGY = '\U000f5005' if _CUSTOM else '✦'
 ICON_OPENCODE = '\U000f5004' if _CUSTOM else '◈'
+ICON_DEEPSEEK = '◉'
+ICON_OTHER = '●'
 ICON_MAC = '\uf179'
 ICON_LINUX = '\ue712'
 
 # Pure-black Omarchy monochrome palette (colour only for brand & status)
-RULE = (30, 30, 34)
+RULE = (28, 28, 33)
 TRACK = (36, 36, 42)
-TEXT = (232, 232, 230)
-SUBTEXT = (168, 168, 166)
-DIM = (112, 112, 118)
+TEXT = (237, 237, 236)
+SUBTEXT = (148, 148, 156)
+DIM = (108, 108, 117)
 FAINT = (62, 62, 68)
 
-GREEN = (152, 191, 134)
-YELLOW = (226, 185, 100)
-RED = (236, 122, 112)
+GREEN = (124, 198, 141)
+YELLOW = (229, 181, 103)
+RED = (240, 106, 100)
 LAVENDER = (178, 160, 240)
 BLUE = (92, 158, 255)
+DEEPSEEK_BLUE = (106, 133, 255)
+OPENCODE_SAGE = (110, 196, 192)
 
 BRAND = {
     'claude': (218, 119, 86),
     'claude2': (218, 119, 86),
     'codex': (222, 222, 220),
     'antigravity': BLUE,
-    'opencode': (184, 184, 186),
+    'deepseek': DEEPSEEK_BLUE,
+    'opencode': OPENCODE_SAGE,
+    'other': (148, 148, 156),
+}
+PROVIDER_META = {
+    'claude': (ICON_CLAUDE, 'claude'),
+    'antigravity': (ICON_AGY, 'gemini'),
+    'codex': (ICON_CODEX, 'codex'),
+    'deepseek': (ICON_DEEPSEEK, 'deepseek'),
+    'opencode': (ICON_OPENCODE, 'opencode'),
+    'other': (ICON_OTHER, 'other'),
 }
 TAG_C1 = (110, 150, 148)
 TAG_C2 = (212, 169, 95)
 
 # Stacking order bottom -> top inside the Braille velocity curve
-STACK_PROVIDERS = ('claude', 'antigravity', 'codex')
+STACK_PROVIDERS = ('claude', 'antigravity', 'codex', 'deepseek', 'opencode', 'other')
 
 RANGES = [
     ('1', '24h', 24),
@@ -189,24 +211,343 @@ def read_json(path):
         return {}
 
 
+def _load_hidden_accounts():
+    hidden = set()
+    for p in USAGE_ACCOUNTS_PATHS:
+        d = read_json(p)
+        if isinstance(d.get('hidden'), list):
+            hidden.update(str(k).strip().lower() for k in d['hidden'] if str(k).strip())
+            break
+    return hidden
+
+
+def _account_hidden(hidden, provider, tag=''):
+    p = provider.lower()
+    t = tag.strip().lower()
+    if p in hidden:
+        return True
+    if t and f'{p}:{t}' in hidden:
+        return True
+    return False
+
+
 def norm_provider(prov, model=''):
     p = (prov or '').lower()
     m = (model or '').lower()
-    if 'anti' in p or 'agy' in p or 'gemini' in m:
+    if 'deepseek' in p or 'deepseek' in m:
+        return 'deepseek'
+    if 'anti' in p or 'agy' in p or 'gemini' in p or 'gemini' in m or 'google' in p:
         return 'antigravity'
-    if 'codex' in p or 'gpt' in m or 'codex' in m:
+    if 'codex' in p or 'openai' in p or 'gpt' in m or 'codex' in m or m.startswith(('o1', 'o3', 'o4')):
         return 'codex'
-    return 'claude'
+    if 'claude' in p or 'anthropic' in p or any(k in m for k in ('claude', 'opus', 'sonnet', 'haiku')):
+        return 'claude'
+    if any(k in p for k in ('opencode', 'openrouter', 'fireworks', 'deepinfra', 'together', 'groq', 'xai', 'grok', 'near')):
+        return 'opencode'
+    if any(k in m for k in ('glm', 'qwen', 'kimi', 'minimax', 'llama', 'mistral', 'grok')):
+        return 'opencode'
+    return 'other'
+
+
+_ANSI_ESCAPE_RE = re.compile(
+    r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x1f\x7f-\x9f]'
+)
+_JSONL_FILE_CACHE = {}  # path_str -> (mtime_ns, size, [(hr, prov, model, tok), ...])
+
+
+def _sanitize_text(val, fallback='unknown'):
+    s = _ANSI_ESCAPE_RE.sub('', str(val or '')).strip()
+    return s or fallback
+
+
+def _safe_int(val):
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _pretty_model_name(model_id):
+    s = _sanitize_text(model_id, 'unknown')
+    if '/' in s:
+        s = s.rsplit('/', 1)[-1]
+    return _sanitize_text(s, 'unknown')
+
+
+def _record_token_event(
+    hr, prov, model, tok, local_host, now_hour, min_hr, hm_min_hr, today_start_hr,
+    hourly_by_prov, daily_heatmap, daily_dom, model_totals, host_totals, totals,
+):
+    hr = _safe_int(hr)
+    tok = _safe_int(tok)
+    if hr <= 0 or tok <= 0:
+        return
+    p = norm_provider(prov, model)
+    mname = _pretty_model_name(model)
+    totals['all'] += tok
+    if hr >= today_start_hr:
+        totals['today'] += tok
+    if hr >= now_hour - 7 * 24:
+        totals['7d'] += tok
+    if hr >= min_hr:
+        totals['window'] += tok
+        slot = hourly_by_prov.setdefault(hr, {})
+        slot[p] = slot.get(p, 0) + tok
+        mkey = (p, mname)
+        model_totals[mkey] = model_totals.get(mkey, 0) + tok
+        host_totals[local_host] = host_totals.get(local_host, 0) + tok
+    if hr >= hm_min_hr:
+        day_key = datetime.fromtimestamp(hr * 3600).strftime('%Y-%m-%d')
+        daily_heatmap[day_key] = daily_heatmap.get(day_key, 0) + tok
+        dslot = daily_dom.setdefault(day_key, {})
+        dslot[p] = dslot.get(p, 0) + tok
+
+
+def _parse_iso_hour(ts):
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+        return int(dt.timestamp()) // 3600
+    except ValueError:
+        return None
+
+
+def _parse_claude_jsonl_cached(path, st):
+    key = str(path)
+    cached = _JSONL_FILE_CACHE.get(key)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    # Deduplicate streaming usage chunks by message/request ID, keeping the final/max total.
+    by_msg = {}
+    anon_events = []
+    try:
+        with path.open('r', encoding='utf-8', errors='ignore') as fh:
+            for line in fh:
+                if '"usage"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                msg = obj.get('message')
+                if not isinstance(msg, dict):
+                    continue
+                usage = msg.get('usage')
+                if not isinstance(usage, dict):
+                    continue
+                tok = (
+                    _safe_int(usage.get('input_tokens'))
+                    + _safe_int(usage.get('output_tokens'))
+                    + _safe_int(usage.get('cache_read_input_tokens'))
+                    + _safe_int(usage.get('cache_creation_input_tokens'))
+                )
+                hr = _parse_iso_hour(obj.get('timestamp'))
+                if not hr or tok <= 0:
+                    continue
+                model = _pretty_model_name(msg.get('model') or 'claude')
+                msg_id = msg.get('id') or obj.get('requestId')
+                if isinstance(msg_id, str) and msg_id:
+                    prev = by_msg.get(msg_id)
+                    if prev is None or tok >= prev[3]:
+                        by_msg[msg_id] = (hr, 'claude', model, tok)
+                else:
+                    anon_events.append((hr, 'claude', model, tok))
+    except OSError:
+        return []
+    events = list(by_msg.values()) + anon_events
+    _JSONL_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, events)
+    return events
+
+
+def _parse_codex_jsonl_cached(path, st):
+    key = str(path)
+    cached = _JSONL_FILE_CACHE.get(key)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    events = []
+    model = 'codex'
+    last_cum_total = None
+    try:
+        with path.open('r', encoding='utf-8', errors='ignore') as fh:
+            for line in fh:
+                if 'token_count' not in line and '"model"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                payload = obj.get('payload')
+                if not isinstance(payload, dict):
+                    continue
+                if payload.get('model'):
+                    model = _pretty_model_name(payload['model'])
+                if payload.get('type') != 'token_count':
+                    continue
+                info = payload.get('info')
+                if not isinstance(info, dict):
+                    continue
+                # Deduplicate repeated cumulative snapshots; prefer last_token_usage when total advances.
+                tot_u = info.get('total_token_usage')
+                cum_total = _safe_int(tot_u.get('total_tokens')) if isinstance(tot_u, dict) else 0
+                if cum_total > 0 and cum_total == last_cum_total:
+                    continue
+                if cum_total > 0:
+                    last_cum_total = cum_total
+                last = info.get('last_token_usage')
+                if not isinstance(last, dict):
+                    continue
+                tok = _safe_int(last.get('total_tokens'))
+                hr = _parse_iso_hour(obj.get('timestamp'))
+                if hr and tok > 0:
+                    events.append((hr, 'codex', model, tok))
+    except OSError:
+        return []
+    _JSONL_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, events)
+    return events
+
+
+def _merge_local_jsonl_tokens(
+    now_hour, min_hr, hm_min_hr, today_start_hr,
+    hourly_by_prov, daily_heatmap, daily_dom, model_totals, host_totals, totals,
+):
+    """Fallback read-only scan of Claude Code & Codex session JSONL logs when usage.db is absent.
+    Cached per file by (mtime_ns, size) so 15s dashboard refreshes do zero redundant disk I/O.
+    """
+    local_host = 'Mac' if sys.platform == 'darwin' else _sanitize_text(os.uname().nodename.split('.')[0], 'Linux')
+    cutoff = time.time() - 90 * 86400
+    seen_keys = set()
+
+    # Claude Code transcripts: ~/.claude/projects/*/*.jsonl
+    claude_root = Path.home() / '.claude/projects'
+    if claude_root.is_dir():
+        files = []
+        try:
+            for p in claude_root.glob('*/*.jsonl'):
+                try:
+                    st = p.stat()
+                    if st.st_mtime >= cutoff:
+                        files.append((st.st_mtime, st, p))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        files.sort(key=lambda item: item[0], reverse=True)
+        for _, st, path in files[:200]:
+            seen_keys.add(str(path))
+            for hr, prov, model, tok in _parse_claude_jsonl_cached(path, st):
+                _record_token_event(
+                    hr, prov, model, tok, local_host,
+                    now_hour, min_hr, hm_min_hr, today_start_hr,
+                    hourly_by_prov, daily_heatmap, daily_dom, model_totals, host_totals, totals,
+                )
+
+    # Codex CLI transcripts: ~/.codex/sessions/*/*/*/*.jsonl
+    codex_root = Path.home() / '.codex/sessions'
+    if codex_root.is_dir():
+        files = []
+        try:
+            for p in codex_root.rglob('*.jsonl'):
+                try:
+                    st = p.stat()
+                    if st.st_mtime >= cutoff:
+                        files.append((st.st_mtime, st, p))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        files.sort(key=lambda item: item[0], reverse=True)
+        for _, st, path in files[:200]:
+            seen_keys.add(str(path))
+            for hr, prov, model, tok in _parse_codex_jsonl_cached(path, st):
+                _record_token_event(
+                    hr, prov, model, tok, local_host,
+                    now_hour, min_hr, hm_min_hr, today_start_hr,
+                    hourly_by_prov, daily_heatmap, daily_dom, model_totals, host_totals, totals,
+                )
+
+    # Prune cache entries for deleted/aged-out files.
+    for stale in list(_JSONL_FILE_CACHE):
+        if stale not in seen_keys:
+            _JSONL_FILE_CACHE.pop(stale, None)
+    totals['active_hours'] = len(hourly_by_prov)
+
+
+def _merge_opencode_tokens(now_hour, min_hr, hm_min_hr, today_start_hr, hourly_by_prov, daily_heatmap, daily_dom, model_totals, host_totals, totals):
+    """Merge local OpenCode SQLite token usage (DeepSeek, GLM, Qwen, OpenRouter, etc.) in ~4ms."""
+    if not OPENCODE_DB_PATH.is_file():
+        return
+    try:
+        with closing(sqlite3.connect(f'file:{OPENCODE_DB_PATH}?mode=ro', uri=True, timeout=0.6)) as conn:
+            cur = conn.execute(
+                """
+                SELECT
+                    CAST(time_created / 3600000 AS INTEGER) AS hr,
+                    json_extract(data, '$.providerID') AS prov,
+                    json_extract(data, '$.modelID') AS model,
+                    coalesce(
+                        json_extract(data, '$.tokens.total'),
+                        coalesce(json_extract(data, '$.tokens.input'), 0)
+                        + coalesce(json_extract(data, '$.tokens.output'), 0)
+                        + coalesce(json_extract(data, '$.tokens.reasoning'), 0)
+                        + coalesce(json_extract(data, '$.tokens.cache.read'), 0)
+                        + coalesce(json_extract(data, '$.tokens.cache.write'), 0)
+                    ) AS tok
+                FROM message
+                WHERE json_extract(data, '$.role') = 'assistant'
+                  AND json_extract(data, '$.tokens') IS NOT NULL
+                """
+            )
+            local_host = 'Mac' if sys.platform == 'darwin' else (os.uname().nodename.split('.')[0] or 'Linux')
+            seven_day_min = now_hour - 7 * 24
+            active_win_hours = set()
+            for hr, prov, model, tok in cur:
+                if not hr or not tok or tok <= 0:
+                    continue
+                hr = int(hr)
+                tok = int(tok)
+                p = norm_provider(prov or 'opencode', model or '')
+                mname = _pretty_model_name(model)
+                totals['all'] += tok
+                if hr >= today_start_hr:
+                    totals['today'] += tok
+                if hr >= seven_day_min:
+                    totals['7d'] += tok
+                if hr >= min_hr:
+                    totals['window'] += tok
+                    active_win_hours.add(hr)
+                    slot = hourly_by_prov.setdefault(hr, {})
+                    slot[p] = slot.get(p, 0) + tok
+                    mkey = (p, mname)
+                    model_totals[mkey] = model_totals.get(mkey, 0) + tok
+                    host_totals[local_host] = host_totals.get(local_host, 0) + tok
+                if hr >= hm_min_hr:
+                    day_key = datetime.fromtimestamp(hr * 3600).strftime('%Y-%m-%d')
+                    daily_heatmap[day_key] = daily_heatmap.get(day_key, 0) + tok
+                    dslot = daily_dom.setdefault(day_key, {})
+                    dslot[p] = dslot.get(p, 0) + tok
+            totals['active_hours'] = len(hourly_by_prov)
+    except sqlite3.Error:
+        pass
 
 
 def load_data(range_hours):
     now = int(time.time())
     now_hour = now // 3600
+    hidden = _load_hidden_accounts()
 
     accounts = []
     specs = [
         (
             'claude',
+            'claude',
+            '1',
             'Claude',
             '¹',
             TAG_C1,
@@ -215,23 +556,39 @@ def load_data(range_hours):
         ),
         (
             'claude2',
+            'claude',
+            '2',
             'Claude',
             '²',
             TAG_C2,
             ICON_CLAUDE,
             ('usage-claude-2.json', 'usage-claude2-api.json', 'usage-claude2.json'),
         ),
-        ('codex', 'Codex', '', DIM, ICON_CODEX, ('usage-codex.json',)),
+        ('codex', 'codex', '', 'Codex', '', DIM, ICON_CODEX, ('usage-codex.json',)),
         (
             'antigravity',
+            'antigravity',
+            '',
             'Antigravity',
             '',
             DIM,
             ICON_AGY,
             ('usage-antigravity.json', 'usage.d/antigravity.json'),
         ),
+        (
+            'deepseek',
+            'deepseek',
+            '',
+            'DeepSeek',
+            '',
+            DIM,
+            ICON_DEEPSEEK,
+            ('usage-deepseek.json', 'usage.d/deepseek.json'),
+        ),
     ]
-    for key, label, tag, tag_col, icon, files in specs:
+    for key, prov_id, raw_tag, label, tag, tag_col, icon, files in specs:
+        if _account_hidden(hidden, prov_id, raw_tag):
+            continue
         w7 = w5 = scoped = None
         for cache_dir in CACHE_DIRS:
             for fn in files:
@@ -245,8 +602,11 @@ def load_data(range_hours):
                 for s in d.get('scoped') or []:
                     if scoped is None:
                         scoped = s
+        if key == 'deepseek' and w7 is None and w5 is None:
+            continue
         accounts.append({
             'key': key,
+            'provider_id': prov_id,
             'label': label,
             'tag': tag,
             'tag_col': tag_col,
@@ -258,13 +618,25 @@ def load_data(range_hours):
             'forecast': None,
         })
 
+    # Drop redundant superscript ¹ / ² when only one Claude account is visible.
+    visible_claude = [a for a in accounts if a['provider_id'] == 'claude']
+    if len(visible_claude) <= 1:
+        for a in visible_claude:
+            a['tag'] = ''
+
     forecasts = {}
     hourly_by_prov = {}  # hour -> {provider: tokens}
-    model_rows = []
-    host_rows = []
+    model_totals = {}    # (provider, model) -> tokens
+    host_totals = {}     # host -> tokens
     daily_heatmap = {}   # YYYY-MM-DD -> tokens
     daily_dom = {}       # YYYY-MM-DD -> {provider: tokens}
     totals = {'today': 0, '7d': 0, 'all': 0, 'window': 0, 'active_hours': 0}
+
+    today_start_hr = int(
+        datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    ) // 3600
+    min_hr = (now_hour - range_hours) if range_hours else 0
+    hm_min_hr = now_hour - 120 * 24
 
     if DB_PATH.is_file():
         try:
@@ -285,9 +657,6 @@ def load_data(range_hours):
                             'hits_at': hits_at, 'reset': reset,
                         }
 
-                today_start_hr = int(
-                    datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-                ) // 3600
                 totals['today'] = conn.execute(
                     'SELECT coalesce(sum(tokens), 0) FROM tokens WHERE hour >= ?', (today_start_hr,)
                 ).fetchone()[0]
@@ -297,8 +666,6 @@ def load_data(range_hours):
                 totals['all'] = conn.execute(
                     'SELECT coalesce(sum(tokens), 0) FROM tokens'
                 ).fetchone()[0]
-
-                min_hr = (now_hour - range_hours) if range_hours else 0
                 totals['window'] = conn.execute(
                     'SELECT coalesce(sum(tokens), 0) FROM tokens WHERE hour >= ?', (min_hr,)
                 ).fetchone()[0]
@@ -314,23 +681,20 @@ def load_data(range_hours):
                     slot = hourly_by_prov.setdefault(hr, {})
                     slot[p] = slot.get(p, 0) + tok
 
-                model_rows = conn.execute(
-                    """
-                    SELECT provider, model, sum(tokens) as tok
-                    FROM tokens WHERE hour >= ?
-                    GROUP BY provider, model
-                    ORDER BY tok DESC
-                    LIMIT 6
-                    """,
+                for prov, model, tok in conn.execute(
+                    'SELECT provider, model, sum(tokens) FROM tokens WHERE hour >= ? GROUP BY provider, model',
                     (min_hr,),
-                ).fetchall()
+                ):
+                    p = norm_provider(prov, model)
+                    mkey = (p, _pretty_model_name(model))
+                    model_totals[mkey] = model_totals.get(mkey, 0) + tok
 
-                host_rows = conn.execute(
-                    'SELECT host, sum(tokens) FROM tokens WHERE hour >= ? GROUP BY host ORDER BY sum(tokens) DESC',
+                for host, tok in conn.execute(
+                    'SELECT host, sum(tokens) FROM tokens WHERE hour >= ? GROUP BY host',
                     (min_hr,),
-                ).fetchall()
+                ):
+                    host_totals[host] = host_totals.get(host, 0) + tok
 
-                hm_min_hr = now_hour - 120 * 24
                 for hr, prov, model, tok in conn.execute(
                     'SELECT hour, provider, model, sum(tokens) FROM tokens WHERE hour >= ? GROUP BY hour, provider, model',
                     (hm_min_hr,),
@@ -342,6 +706,27 @@ def load_data(range_hours):
                     dslot[p] = dslot.get(p, 0) + tok
         except sqlite3.Error:
             pass
+    else:
+        _merge_local_jsonl_tokens(
+            now_hour, min_hr, hm_min_hr, today_start_hr,
+            hourly_by_prov, daily_heatmap, daily_dom, model_totals, host_totals, totals,
+        )
+
+    _merge_opencode_tokens(
+        now_hour, min_hr, hm_min_hr, today_start_hr,
+        hourly_by_prov, daily_heatmap, daily_dom, model_totals, host_totals, totals,
+    )
+
+    model_rows = sorted(
+        [(p, m, tok) for (p, m), tok in model_totals.items() if tok > 0],
+        key=lambda r: r[2],
+        reverse=True,
+    )[:6]
+    host_rows = sorted(
+        [(h, tok) for h, tok in host_totals.items() if tok > 0],
+        key=lambda r: r[1],
+        reverse=True,
+    )
 
     for acc in accounts:
         acc['forecast'] = forecasts.get(acc['key'])
@@ -631,15 +1016,15 @@ def _provider_mix_line(prov_totals):
     tot = sum(prov_totals.values())
     if tot <= 0:
         return ''
-    icons = {'claude': ICON_CLAUDE, 'antigravity': ICON_AGY, 'codex': ICON_CODEX}
     bits = []
     for p in STACK_PROVIDERS:
         v = prov_totals.get(p, 0.0)
         if v <= 0:
             continue
+        icon, _ = PROVIDER_META.get(p, (ICON_OTHER, p))
         pct = (v / tot) * 100.0
         pct_s = '<1%' if pct < 1.0 else f'{pct:.0f}%'
-        bits.append(f'{fg(BRAND[p])}{icons[p]} {fg(DIM)}{pct_s}{RST}')
+        bits.append(f'{fg(BRAND.get(p, SUBTEXT))}{icon} {fg(DIM)}{pct_s}{RST}')
     return '   '.join(bits)
 
 
@@ -919,11 +1304,16 @@ def render_frame(data, range_idx, cols, rows):
     peak_val = max(series_tot) if series_tot else 0.0
     avg_hr = totals['window'] / max(1, totals['active_hours']) if totals['active_hours'] > 0 else 0
 
+    active_provs = [p for p in STACK_PROVIDERS if any(v > 0 for v in per_prov.get(p, ()))]
+    if not active_provs:
+        active_provs = ['claude', 'antigravity', 'codex']
+    legend_parts = []
+    for p in active_provs:
+        ic, lbl = PROVIDER_META.get(p, (ICON_OTHER, p))
+        legend_parts.append(f'{fg(BRAND.get(p, SUBTEXT))}{ic} {fg(DIM)}{lbl}')
     legend = (
-        f'{fg(BRAND["claude"])}{ICON_CLAUDE} {fg(DIM)}claude  '
-        f'{fg(BRAND["antigravity"])}{ICON_AGY} {fg(DIM)}gemini  '
-        f'{fg(BRAND["codex"])}{ICON_CODEX} {fg(DIM)}codex  '
-        f'{fg(FAINT)}·  {fg(DIM)}peak {fmt_tokens(peak_val)}{unit}{RST}'
+        '  '.join(legend_parts)
+        + f'  {fg(FAINT)}·  {fg(DIM)}peak {fmt_tokens(peak_val)}{unit}{RST}'
     )
     out.append(margin + section_rule('velocity', legend, w))
     out.append('')
@@ -1043,7 +1433,7 @@ def render_frame(data, range_idx, cols, rows):
 
     for prov, model, tok in models[:max_models]:
         pk = norm_provider(prov, model)
-        icon = ICON_AGY if pk == 'antigravity' else (ICON_CODEX if pk == 'codex' else ICON_CLAUDE)
+        icon, _ = PROVIDER_META.get(pk, (ICON_OTHER, pk))
         col = BRAND.get(pk, SUBTEXT)
         pct = (tok / total_win) * 100.0
         stats = f'{fmt_tokens(tok):>6}  {pct:>2.0f}%'
@@ -1066,7 +1456,7 @@ def render_frame(data, range_idx, cols, rows):
         for idx, (hname, htok) in enumerate(hosts[:2]):
             hpct = (htok / h_total) * 100.0
             hpct_s = '<1%' if hpct < 1.0 else f'{hpct:.0f}%'
-            short_h = 'Mac' if 'mac' in hname.lower() else hname.split('.')[0].capitalize()
+            short_h = 'Mac' if 'mac' in hname.lower() else _sanitize_text(hname.split('.')[0], 'Host').capitalize()
             hicon = ICON_MAC if 'mac' in hname.lower() else ICON_LINUX
             hcol = SUBTEXT if idx == 0 else DIM
             bits.append(f'{fg(hcol)}{hicon} {short_h} {hpct_s}{RST}')

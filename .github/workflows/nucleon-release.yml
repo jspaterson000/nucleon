@@ -19,7 +19,7 @@ env:
 
 jobs:
   identify:
-    if: github.repository == 'jspaterson000/nucleonic' && github.ref == 'refs/heads/main'
+    if: github.repository == 'jspaterson000/nucleon' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       build_id: ${{ steps.id.outputs.build_id }}

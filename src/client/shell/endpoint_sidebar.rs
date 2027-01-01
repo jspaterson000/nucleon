@@ -1,4 +1,4 @@
-use super::render::{display_width, put_right_text, put_text, ShellRenderState};
+use super::render::{ShellRenderState, display_width, put_right_text, put_text};
 use super::*;
 
 fn collapsed_groups_for_endpoint<'a>(
@@ -272,6 +272,8 @@ fn render_agent_first_collapsed(
         config,
         state.triage,
         state.hovered_agent,
+        state.pending_agent_focus,
+        state.spinner_frame,
         hits,
     );
 
@@ -318,7 +320,7 @@ fn render_agent_first_collapsed(
         let row_bg = if active && state.endpoints.len() > 1 {
             Some(palette.active_row_bg)
         } else if hovered {
-            Some(ratatui::style::Color::Rgb(14, 14, 16))
+            Some(ratatui::style::Color::Rgb(11, 11, 14))
         } else {
             None
         };
@@ -818,6 +820,9 @@ pub(super) fn render_expanded(
         state.triage,
         state.hovered_agent,
         state.hovered_agent_note,
+        state.pending_agent_focus,
+        state.usage.show_claude_account_tags(),
+        state.spinner_frame,
         state.agent_scroll,
         hits,
     );
@@ -954,7 +959,7 @@ fn render_machine_summaries(
         let row_bg = if active && state.endpoints.len() > 1 {
             Some(palette.active_row_bg)
         } else if hovered {
-            Some(ratatui::style::Color::Rgb(14, 14, 16))
+            Some(ratatui::style::Color::Rgb(11, 11, 14))
         } else {
             None
         };
@@ -1060,6 +1065,7 @@ fn render_machine_summaries(
             }
         }
 
+        let avail = right_edge.saturating_sub(name_x + name_w + 3);
         let (detail, detail_style, red_prefix) = if auth_needed {
             (
                 "needs sign-in".to_owned(),
@@ -1075,7 +1081,7 @@ fn render_machine_summaries(
         } else if offline {
             (status_text.to_owned(), Style::default().fg(color), 0)
         } else {
-            let (detail, red_prefix) = session_summary(endpoint, active);
+            let (detail, red_prefix) = session_summary(endpoint, active, usize::from(avail));
             let style = if detail == "idle" {
                 Style::default().fg(palette.surface1)
             } else {
@@ -1084,7 +1090,6 @@ fn render_machine_summaries(
             (detail, style, red_prefix)
         };
 
-        let avail = right_edge.saturating_sub(name_x + name_w + 3);
         let detail_w = display_width(&detail).min(avail);
         if detail_w > 0 {
             let detail_x = right_edge.saturating_sub(detail_w + 2);
@@ -1241,7 +1246,11 @@ pub(super) fn machine_name(endpoint: &ClientShellEndpoint) -> String {
 /// "1 needs you · 1 working · 2 sessions", counting the same rows the agents list
 /// shows, and the length of the leading "needs you" part (0 when none). It leads, so
 /// a narrow sidebar cuts the plain count, not the part that needs you.
-fn session_summary(endpoint: &ClientShellEndpoint, active: bool) -> (String, usize) {
+fn session_summary(
+    endpoint: &ClientShellEndpoint,
+    active: bool,
+    max_width: usize,
+) -> (String, usize) {
     use crate::api::schema::AgentStatus;
     let Some(snapshot) = endpoint.snapshot.as_deref() else {
         return ("…".to_owned(), 0);
@@ -1259,33 +1268,65 @@ fn session_summary(endpoint: &ClientShellEndpoint, active: bool) -> (String, usi
             )
         })
         .map(|a| {
-            super::tab_sessions::members(snapshot, &a.pane_id, true)
-                .into_iter()
+            let members = super::tab_sessions::members(snapshot, &a.pane_id, true);
+            let status = members
+                .iter()
                 .map(|member| member.agent_status)
                 .max_by_key(|status| super::status_priority(*status))
-                .unwrap_or(a.agent_status)
+                .unwrap_or(a.agent_status);
+            let testing = status != AgentStatus::Blocked
+                && members.iter().any(|member| {
+                    super::triage::token_value(&member.tokens, "activity") == Some("testing")
+                });
+            (status, testing)
         })
         .collect::<Vec<_>>();
-    let working = sessions
-        .iter()
-        .filter(|status| **status == AgentStatus::Working)
-        .count();
     let blocked = sessions
         .iter()
-        .filter(|status| **status == AgentStatus::Blocked)
+        .filter(|(status, _)| *status == AgentStatus::Blocked)
         .count();
-    let needs_you = (blocked > 0).then(|| format!("{blocked} needs you"));
-    let red_prefix = needs_you.as_ref().map_or(0, |text| text.chars().count());
-    let mut parts = needs_you.into_iter().collect::<Vec<_>>();
-    if working > 0 {
-        parts.push(format!("{working} working"));
+    let testing = sessions.iter().filter(|(_, testing)| *testing).count();
+    let working = sessions
+        .iter()
+        .filter(|(status, testing)| !*testing && *status == AgentStatus::Working)
+        .count();
+    let total = sessions.len();
+
+    let build = |needs_lbl: &str, test_lbl: &str, work_lbl: &str, include_total: bool| {
+        let needs = (blocked > 0).then(|| format!("{blocked} {needs_lbl}"));
+        let red_prefix = needs.as_ref().map_or(0, |text| text.chars().count());
+        let mut parts = needs.into_iter().collect::<Vec<_>>();
+        if testing > 0 {
+            parts.push(format!("{testing} {test_lbl}"));
+        }
+        if working > 0 {
+            parts.push(format!("{working} {work_lbl}"));
+        }
+        if parts.is_empty() {
+            parts.push(match total {
+                0 => "idle".to_owned(),
+                1 => "1 session".to_owned(),
+                n => format!("{n} sessions"),
+            });
+        } else if include_total && total > 0 {
+            parts.push(format!("{total}"));
+        }
+        (parts.join(" · "), red_prefix)
+    };
+
+    // Prefer full readable labels, gracefully compacting before truncating so we
+    // never clip mid-word or leave a dangling `·`.
+    for (needs_lbl, test_lbl, work_lbl, include_total) in [
+        ("needs me", "testing", "active", true),
+        ("needs me", "testing", "active", false),
+        ("needs", "test", "active", false),
+    ] {
+        let candidate = build(needs_lbl, test_lbl, work_lbl, include_total);
+        if usize::from(display_width(&candidate.0)) <= max_width {
+            return candidate;
+        }
     }
-    parts.push(match sessions.len() {
-        0 => "idle".to_owned(),
-        1 => "1 session".to_owned(),
-        n => format!("{n} sessions"),
-    });
-    (parts.join(" · "), red_prefix)
+    build("needs", "test", "active", false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

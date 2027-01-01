@@ -109,6 +109,9 @@ const STALE_DAYS: u32 = 7;
 /// Hold a newly-seen session's `Done` sort position briefly so clicking through
 /// finished tabs never teleports rows out from under your cursor.
 pub(super) const SEEN_SORT_HOLD: Duration = Duration::from_secs(20);
+/// Hold relative sidebar row order briefly while actively stepping with Option+Up/Down
+/// so transient status/recency updates never make rows jump or ping-pong mid-navigation.
+pub(super) const NAV_SORT_FREEZE: Duration = Duration::from_millis(2500);
 
 impl TriageEntry {
     /// Only automatic flags (done / seen): nothing the user chose.
@@ -129,12 +132,13 @@ impl TriageEntry {
     }
 }
 
-/// A pane's display status, and whether it reads as "seen" or "background".
+/// A pane's display status, and whether it reads as "seen", "background", or "testing".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RowState {
     pub(super) status: AgentStatus,
     pub(super) seen: bool,
     pub(super) background: bool,
+    pub(super) testing: bool,
     /// Temporarily keep this newly-seen row in the `Done` sort bucket so clicking
     /// away from a finished session doesn't instantly teleport rows under your cursor.
     pub(super) hold_done_rank: bool,
@@ -144,19 +148,22 @@ impl RowState {
     pub(super) fn group(self) -> u8 {
         if self.hold_done_rank {
             1
+        } else if self.testing {
+            2
         } else {
             TriageState::status_group(self.status, self.seen, self.background)
         }
     }
 
     /// Which pane speaks for a split session (lower wins): one that needs you, then
-    /// running work, and only then finished panes.
+    /// running tests or active work, and only then finished panes.
     fn session_rank(self) -> u8 {
         match self.status {
             AgentStatus::Blocked => 0,
-            AgentStatus::Working if self.background => 2,
-            AgentStatus::Working => 1,
-            _ => self.group().saturating_add(3),
+            _ if self.testing => 1,
+            AgentStatus::Working if self.background => 3,
+            AgentStatus::Working => 2,
+            _ => self.group().saturating_add(4),
         }
     }
 
@@ -188,6 +195,10 @@ pub(super) struct TriageState {
     /// clicking between tabs never shuffles the sidebar under your cursor.
     #[serde(skip)]
     seen_sort_hold: HashMap<String, Instant>,
+    /// Temporary relative row order snapshot captured during Option+Up/Down stepping
+    /// so background status/recency jitter cannot shuffle rows under the cursor.
+    #[serde(skip)]
+    nav_order_freeze: Option<(Vec<(ClientEndpointId, String)>, Instant)>,
 }
 
 impl TriageState {
@@ -587,6 +598,37 @@ impl TriageState {
         self.seen_sort_hold.clear();
     }
 
+    /// Snapshot or extend the temporary Option+Up/Down sort-order freeze.
+    pub(super) fn touch_nav_order_freeze(&mut self, order: Vec<(ClientEndpointId, String)>) {
+        let deadline = Instant::now() + NAV_SORT_FREEZE;
+        match &mut self.nav_order_freeze {
+            Some((_, prev_deadline)) if Instant::now() < *prev_deadline => {
+                *prev_deadline = deadline;
+            }
+            slot => {
+                *slot = Some((order, deadline));
+            }
+        }
+    }
+
+    pub(super) fn clear_nav_order_freeze(&mut self) {
+        self.nav_order_freeze = None;
+    }
+
+    pub(super) fn nav_frozen_position(
+        &self,
+        endpoint_id: &ClientEndpointId,
+        pane_id: &str,
+    ) -> Option<usize> {
+        let (order, deadline) = self.nav_order_freeze.as_ref()?;
+        if Instant::now() >= *deadline {
+            return None;
+        }
+        order
+            .iter()
+            .position(|(ep, pid)| ep == endpoint_id && pid == pane_id)
+    }
+
     /// Effective display status: keeps `Done` sticky across focus/clicks while
     /// `entry.ready` is latched, and honours explicit dismissal for the current
     /// server `state_change_seq`.
@@ -622,7 +664,9 @@ impl TriageState {
     ) -> RowState {
         let entry = self.resolve(endpoint_id, agent);
         let status = self.effective_status(endpoint_id, agent, &entry);
-        let seen = entry.seen && status == AgentStatus::Idle;
+        let testing = status != AgentStatus::Blocked
+            && token_value(&agent.tokens, "activity") == Some("testing");
+        let seen = !testing && entry.seen && status == AgentStatus::Idle;
         let key = Self::key_for(endpoint_id, agent);
         let hold_done_rank = seen
             && self
@@ -632,8 +676,10 @@ impl TriageState {
         RowState {
             status,
             seen,
-            background: status == AgentStatus::Working
+            background: !testing
+                && status == AgentStatus::Working
                 && token_value(&agent.tokens, "activity") == Some("background"),
+            testing,
             hold_done_rank,
         }
     }

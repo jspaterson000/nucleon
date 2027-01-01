@@ -10,17 +10,17 @@ use std::{
 pub(super) const REMOTE_BRIDGE_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
 
 use super::{
-    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess,
-    LimitedRead, Signal,
+    ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, LimitedRead, Signal,
+    read_limited_reader,
 };
 
 pub(crate) use super::unix_common::{
-    configure_status_command, create_remote_private_dir, create_remote_ssh_config_dir,
-    create_remote_ssh_config_file, hostname, local_datetime, remote_bridge_endpoint_path,
-    remote_private_temp_base, remote_reattach_argument, remote_reattach_program,
-    remote_ssh_config_paths, set_default_plugin_pane_pwd, shutdown_client_stream,
-    status_commands_supported, wait_client_stream_readable, write_client_stream,
-    ClientStreamReader, StatusCommandGuard,
+    ClientStreamReader, StatusCommandGuard, configure_status_command, create_remote_private_dir,
+    create_remote_ssh_config_dir, create_remote_ssh_config_file, hostname, local_datetime,
+    remote_bridge_endpoint_path, remote_private_temp_base, remote_reattach_argument,
+    remote_reattach_program, remote_ssh_config_paths, set_default_plugin_pane_pwd,
+    shutdown_client_stream, status_commands_supported, wait_client_stream_readable,
+    write_client_stream,
 };
 
 #[cfg(test)]
@@ -796,11 +796,14 @@ pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
 }
 
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
-    let Some(session_id) = process_session_id(child_pid) else {
+    if child_pid == 0 {
         return Vec::new();
-    };
+    }
 
-    let mut pids = Vec::new();
+    let target_session = process_session_id(child_pid).unwrap_or(child_pid as i32);
+    let mut session_pids = Vec::new();
+    let mut ppid_pairs = Vec::new();
+
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let file_name = entry.file_name();
         let Some(pid_str) = file_name.to_str() else {
@@ -809,15 +812,60 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
         if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
-        if process_session_id(pid) == Some(session_id) {
-            pids.push(pid);
+        let Some((state, ppid, session)) = process_state_ppid_session(pid) else {
+            continue;
+        };
+        if matches!(state, 'Z' | 'X') {
+            continue;
+        }
+        if session == target_session {
+            session_pids.push(pid);
+        }
+        ppid_pairs.push((pid, ppid));
+    }
+
+    super::collect_session_and_descendant_pids_excluding(
+        child_pid,
+        &session_pids,
+        &ppid_pairs,
+        std::process::id(),
+        |pid| process_argv(pid).is_some_and(|argv| super::argv_is_protected_nucleon_daemon(&argv)),
+    )
+}
+
+/// Returns true when any live descendant process of `child_pid` is running a
+/// recognized test runner.
+pub fn pane_running_test(child_pid: u32) -> bool {
+    const MAX_INSPECTED_PIDS: usize = 64;
+    if child_pid == 0 {
+        return false;
+    }
+    for pid in session_processes(child_pid)
+        .into_iter()
+        .filter(|&pid| pid != child_pid)
+        .take(MAX_INSPECTED_PIDS)
+    {
+        if let Some(argv) = process_argv(pid) {
+            if super::argv_is_test_runner(&argv) {
+                return true;
+            }
         }
     }
-    pids
+    false
+}
+
+fn process_state_ppid_session(pid: u32) -> Option<(char, u32, i32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.get(stat.rfind(')')? + 2..)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After (comm): state(0) ppid(1) pgrp(2) session(3)
+    let state = fields.first()?.chars().next()?;
+    let ppid: u32 = fields.get(1)?.parse().ok()?;
+    let session: i32 = fields.get(3)?.parse().ok()?;
+    Some((state, ppid, session))
 }
 
 pub fn signal_processes(pids: &[u32], signal: Signal) {

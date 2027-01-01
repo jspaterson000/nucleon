@@ -130,7 +130,14 @@ fn calm_preview() {
     let path = std::env::var("HERDR_PREVIEW_CONFIG")
         .unwrap_or_else(|_| format!("{home}/.config/herdr/config.toml"));
     let text = std::fs::read_to_string(path).unwrap();
-    let config: Config = toml::from_str(&text).unwrap();
+    let mut config: Config = toml::from_str(&text).unwrap();
+    if std::env::var_os("HERDR_PREVIEW_OBSIDIAN").is_some() {
+        config.theme.name = Some("obsidian".into());
+        config.theme.custom = Some(crate::config::CustomThemeColors {
+            sidebar_bg: Some("#000000".into()),
+            ..Default::default()
+        });
+    }
     let (mut state, remote) = super::endpoints::state_with_remote();
     state.config = ClientShellConfig::from_config(&config);
     state.config.agent_first_sidebar = true;
@@ -139,6 +146,9 @@ fn calm_preview() {
 
     let mut local = snapshot();
     local.agents.clear();
+    if let Some(p) = local.panes.first_mut() {
+        p.focused = false;
+    }
     session(
         &mut local,
         1,
@@ -147,17 +157,21 @@ fn calm_preview() {
         "claude",
         AgentStatus::Blocked,
         "\u{f179}",
-        &[],
+        &[("session_focus", "Needs approval to run prod migration")],
     );
     session(
         &mut local,
         2,
-        "Herdr calm sidebar",
-        "herdr",
+        "Nucleon obsidian polish",
+        "nucleonic",
         "claude",
         AgentStatus::Working,
         "\u{f179}",
-        &[("pr", "#3650 · checks failing"), ("pr_state", "failing")],
+        &[
+            ("activity", "testing"),
+            ("branch", "feat/inky-black-ux"),
+            ("session_focus", "Running sidebar & close-session tests"),
+        ],
     );
     session(
         &mut local,
@@ -167,7 +181,11 @@ fn calm_preview() {
         "codex",
         AgentStatus::Done,
         "\u{f179}",
-        &[("pr", "#3652 · landed"), ("pr_state", "landed")],
+        &[
+            ("pr", "#3652 · landed"),
+            ("pr_state", "landed"),
+            ("branch", "fix/webhook-backoff"),
+        ],
     );
     session(
         &mut local,
@@ -185,11 +203,14 @@ fn calm_preview() {
         &mut local,
         5,
         "Usage forecast spread",
-        "herdr",
+        "nucleonic",
         "claude",
         AgentStatus::Idle,
         "\u{f179}",
-        &[("triage_lane", "next")],
+        &[
+            ("triage_lane", "next"),
+            ("session_focus", "Monte Carlo pacing curves verified"),
+        ],
     );
     session(
         &mut local,

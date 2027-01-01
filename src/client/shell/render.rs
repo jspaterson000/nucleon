@@ -10,7 +10,7 @@ mod tabs;
 pub(super) use super::agent_sidebar::{ordered_agent_pane_ids, render_agent_panel};
 pub(super) use super::aggregate_navigation::navigator_rows as client_navigator_rows;
 pub(super) use overlays::{
-    render_client_overlay, render_context_menu, render_global_menu, OverlayRender,
+    OverlayRender, render_client_overlay, render_context_menu, render_global_menu,
 };
 pub(super) use sidebar::{render_collapsed_sidebar, render_sidebar, workspace_entries};
 pub(super) use tabs::{render_tab_bar, tab_bar_status_width};
@@ -261,7 +261,9 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) hovered_usage_row: Option<usize>,
     pub(super) hovered_agent: Option<&'a (ClientEndpointId, String)>,
     pub(super) hovered_agent_note: Option<&'a (ClientEndpointId, String)>,
+    pub(super) pending_agent_focus: Option<(&'a ClientEndpointId, &'a str)>,
     pub(super) hovered_machine: Option<&'a ClientEndpointId>,
+    pub(super) spinner_frame: usize,
 }
 
 pub(super) fn render_shell(
@@ -313,6 +315,7 @@ pub(super) fn render_shell(
                 state
                     .selected_workspace_id
                     .map(|target| target.workspace_id.as_str()),
+                state.spinner_frame,
                 &mut hits,
             );
         } else {

@@ -1256,7 +1256,13 @@ impl ClientShellState {
                 }
             }
             ClientContextMenuAction::AgentClose => {
-                self.request_workspace_close_on_endpoint(endpoint_id, workspace_id, None, outcome);
+                self.request_agent_session_close(
+                    endpoint_id,
+                    workspace_id,
+                    tab_id,
+                    pane_id,
+                    outcome,
+                );
             }
             _ => {}
         }

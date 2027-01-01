@@ -94,6 +94,9 @@ pub enum AppEvent {
     /// The detector saw the pane's agent start or stop having only background
     /// work left. Presentation detail of `Working`; never changes the state.
     BackgroundWorkObserved { pane_id: PaneId, active: bool },
+    /// Process inspection saw a test runner start or finish inside the pane.
+    /// Presentation detail; never changes the underlying agent state.
+    TestActivityObserved { pane_id: PaneId, active: bool },
     /// Fallback detector state changed in a pane.
     StateChanged {
         pane_id: PaneId,

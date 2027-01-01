@@ -1,14 +1,14 @@
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque},
-    ffi::{c_void, OsStr},
-    mem::{size_of, MaybeUninit},
+    ffi::{OsStr, c_void},
+    mem::{MaybeUninit, size_of},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     ptr::{copy_nonoverlapping, null_mut},
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering},
         Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -28,8 +28,8 @@ pub(crate) fn allow_unelevated_clients() {
 }
 
 pub(crate) fn probe_local_server(path: &std::path::Path) -> std::io::Result<()> {
-    use interprocess::os::windows::named_pipe::{pipe_mode::Bytes, DuplexPipeStream};
     use interprocess::ConnectWaitMode;
+    use interprocess::os::windows::named_pipe::{DuplexPipeStream, pipe_mode::Bytes};
 
     // The local-socket wrapper ignores wait_mode on Windows in interprocess
     // 2.4.2. Its named-pipe API honors it without importing/reopening a handle.
@@ -42,10 +42,10 @@ pub(crate) fn probe_local_server(path: &std::path::Path) -> std::io::Result<()> 
     .map_err(local_server_connection_error)
 }
 
-pub(crate) fn local_server_security_descriptor(
-) -> std::io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+pub(crate) fn local_server_security_descriptor()
+-> std::io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
     use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -86,8 +86,8 @@ fn user_security_descriptor(
     use interprocess::os::windows::security_descriptor::SecurityDescriptor;
     use widestring::{U16CStr, U16CString};
     use windows_sys::Win32::Security::{
-        Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY,
-        TOKEN_USER,
+        Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -148,7 +148,7 @@ pub(crate) fn local_server_connection_error(error: std::io::Error) -> std::io::E
 pub(crate) fn windows_virtual_terminal_input_active() -> bool {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
-        GetConsoleMode, GetStdHandle, ENABLE_VIRTUAL_TERMINAL_INPUT, STD_INPUT_HANDLE,
+        ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
     };
 
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
@@ -265,7 +265,7 @@ pub(crate) fn replace_file(
 ) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
 
     let source = source
@@ -294,7 +294,7 @@ pub(crate) fn replace_file(
 
 pub(crate) fn config_file_link_count(path: &std::path::Path) -> std::io::Result<u64> {
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
     let file = std::fs::File::open(path)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -318,7 +318,7 @@ pub(crate) fn create_config_temporary(
     use windows_sys::Win32::{
         Foundation::GENERIC_WRITE,
         Storage::FileSystem::{
-            CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
             FILE_SHARE_WRITE,
         },
     };
@@ -456,11 +456,11 @@ use windows_sys::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation},
     Win32::{
         Foundation::{
-            CloseHandle, GlobalFree, LocalFree, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE,
+            CloseHandle, FILETIME, GlobalFree, HANDLE, HWND, INVALID_HANDLE_VALUE, LocalFree,
             MAX_PATH, NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
             STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS, UNICODE_STRING,
         },
-        Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN},
+        Globalization::{CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal},
         Security::SECURITY_ATTRIBUTES,
         Storage::FileSystem::CreateDirectoryW,
         System::{
@@ -473,42 +473,42 @@ use windows_sys::{
             Diagnostics::{
                 Debug::ReadProcessMemory,
                 ToolHelp::{
-                    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First,
-                    Thread32Next, PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD,
-                    THREADENTRY32,
+                    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                    TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                    Thread32Next,
                 },
             },
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JobObjectExtendedLimitInformation, QueryInformationJobObject,
-                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                SetInformationJobObject,
             },
             Memory::{
-                GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, VirtualQueryEx, GMEM_MOVEABLE,
-                MEMORY_BASIC_INFORMATION,
+                GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+                MEMORY_BASIC_INFORMATION, VirtualQueryEx,
             },
             Ole::{CF_DIB, CF_DIBV5, CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT},
             Threading::{
-                GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, IsWow64Process2,
-                OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
-                TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
+                CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS, GetCurrentProcess,
+                GetExitCodeProcess, GetProcessTimes, IsWow64Process2, OpenProcess, OpenThread,
                 PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, THREAD_SUSPEND_RESUME,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
+                ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess,
             },
         },
         UI::{
             Input::{
                 Ime::ImmGetDefaultIMEWnd,
                 KeyboardAndMouse::{
-                    GetKeyboardLayout, SendInput, ToUnicodeEx, INPUT, INPUT_0, INPUT_KEYBOARD,
-                    KEYBDINPUT, KEYEVENTF_KEYUP,
+                    GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+                    SendInput, ToUnicodeEx,
                 },
             },
             Shell::{CommandLineToArgvW, ShellExecuteW},
             WindowsAndMessaging::{
-                GetForegroundWindow, GetWindowThreadProcessId, SendMessageTimeoutW,
-                SMTO_ABORTIFHUNG, WM_IME_CONTROL,
+                GetForegroundWindow, GetWindowThreadProcessId, SMTO_ABORTIFHUNG,
+                SendMessageTimeoutW, WM_IME_CONTROL,
             },
         },
     },
@@ -2626,6 +2626,10 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
     session_processes_from_snapshot(child_pid, &snapshot)
 }
 
+pub fn pane_running_test(_child_pid: u32) -> bool {
+    false
+}
+
 fn session_processes_from_snapshot(child_pid: u32, snapshot: &ProcessSnapshot) -> Vec<u32> {
     if snapshot.entry(child_pid).is_none() {
         return Vec::new();
@@ -3349,9 +3353,9 @@ mod tests {
         use std::io::{Read, Write};
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::Security::{
-            CreateRestrictedToken, GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf,
-            TokenUser, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE,
-            TOKEN_QUERY, TOKEN_USER,
+            CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, GetTokenInformation,
+            ImpersonateLoggedOnUser, LUA_TOKEN, RevertToSelf, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE,
+            TOKEN_QUERY, TOKEN_USER, TokenUser,
         };
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -5036,7 +5040,9 @@ mod tests {
                 30,
                 20,
                 "codex.exe",
-                &["C:\\Users\\herdr\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe"],
+                &[
+                    "C:\\Users\\herdr\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\bin\\codex.exe",
+                ],
             ),
             test_entry(40, 30, "node_repl.exe", &["node_repl.exe"]),
             test_entry(
@@ -5335,12 +5341,16 @@ mod tests {
         let mut cmd = portable_pty::CommandBuilder::new("cmd.exe");
         super::apply_pane_runtime_marker_platform(&mut cmd);
 
-        assert!(git_bash
-            .get_env(super::PANE_RUNTIME_MARKER_ENV_VAR)
-            .is_some_and(|value| !value.is_empty()));
-        assert!(path_resolved_git_bash
-            .get_env(super::PANE_RUNTIME_MARKER_ENV_VAR)
-            .is_some_and(|value| !value.is_empty()));
+        assert!(
+            git_bash
+                .get_env(super::PANE_RUNTIME_MARKER_ENV_VAR)
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert!(
+            path_resolved_git_bash
+                .get_env(super::PANE_RUNTIME_MARKER_ENV_VAR)
+                .is_some_and(|value| !value.is_empty())
+        );
         assert!(cmd.get_env(super::PANE_RUNTIME_MARKER_ENV_VAR).is_none());
         fs::remove_dir_all(root).expect("remove Git Bash fixture");
     }
@@ -5414,11 +5424,7 @@ mod tests {
         let mut calls = 0;
         let ok = super::send_vk_tap_with(super::VK_HANGUL, |_events| {
             calls += 1;
-            if calls == 1 {
-                1
-            } else {
-                0
-            }
+            if calls == 1 { 1 } else { 0 }
         });
         assert!(ok, "the queued key-down may have toggled the IME");
         assert_eq!(calls, 2, "the dropped key-up is retried exactly once");

@@ -39,6 +39,7 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -161,8 +162,84 @@ def fetch_nucleon_json(args: list[str], timeout: float = 1.5) -> dict[str, Any] 
         return None
 
 
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_MAX_SOCKET_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def _herdr_socket_path() -> pathlib.Path | None:
+    if os.environ.get("HERDR_BIN_PATH") or os.environ.get("NUCLEON_BIN"):
+        return None
+    explicit = (os.environ.get("HERDR_SOCKET_PATH") or "").strip()
+    if explicit:
+        p = pathlib.Path(explicit).expanduser()
+        return p if p.exists() else None
+    xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    cfg_dir = (pathlib.Path(xdg).expanduser() if xdg else pathlib.Path.home() / ".config") / "herdr"
+    session = (os.environ.get("HERDR_SESSION") or "").strip()
+    if session and session != "default":
+        if not _SAFE_SESSION_RE.match(session) or ".." in session:
+            return None
+        p = cfg_dir / "sessions" / session / "herdr.sock"
+    else:
+        p = cfg_dir / "herdr.sock"
+    return p if p.exists() else None
+
+
+def _socket_rpc(method: str, params: dict[str, Any], timeout: float = 1.5) -> dict[str, Any] | None:
+    sock_path = _herdr_socket_path()
+    if sock_path is None:
+        return None
+    deadline = time.monotonic() + max(0.1, timeout)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(max(0.05, deadline - time.monotonic()))
+            sock.connect(str(sock_path))
+            sock.sendall(
+                (json.dumps({"id": f"stop:{os.getpid()}", "method": method, "params": params}) + "\n").encode("utf-8")
+            )
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                sock.settimeout(remaining)
+                data = sock.recv(65536)
+                if not data:
+                    break
+                total += len(data)
+                if total > _MAX_SOCKET_RESPONSE_BYTES:
+                    return None
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+        raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not raw:
+            return None
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) and "error" not in parsed else None
+    except (OSError, ValueError):
+        return None
+
+
 def get_live_catalog() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Fetch (panes_by_id, agents_by_id) from the live server (empty on failure)."""
+    """Fetch (panes_by_id, agents_by_id) via ~1ms Unix socket, falling back to CLI."""
+    if getattr(fetch_nucleon_json, "__module__", "") == __name__:
+        sock_res = _socket_rpc("session.snapshot", {}, timeout=1.5)
+        if sock_res is not None:
+            snap = (sock_res.get("result") or {}).get("snapshot") or {}
+            if isinstance(snap, dict) and isinstance(snap.get("panes"), list):
+                panes = {
+                    p["pane_id"]: p
+                    for p in snap["panes"]
+                    if isinstance(p, dict) and isinstance(p.get("pane_id"), str)
+                }
+                agents = {
+                    a["pane_id"]: a
+                    for a in (snap.get("agents") or [])
+                    if isinstance(a, dict) and isinstance(a.get("pane_id"), str)
+                }
+                return panes, agents
     panes_resp = fetch_nucleon_json(["pane", "list"])
     agents_resp = fetch_nucleon_json(["agent", "list"])
     panes = {
@@ -257,7 +334,7 @@ def update_ledger(mutator) -> Any:
 
 
 def ensure_boss_watcher() -> None:
-    """Start the detached boss watcher. A second copy exits at once because of its lock."""
+    """Start the detached boss watcher (double-forked under PID 1, clean env)."""
     script = pathlib.Path(__file__).resolve().parent / "nucleon-titles"
     if not script.is_file():
         return
@@ -266,16 +343,23 @@ def ensure_boss_watcher() -> None:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return  # already running, or no boss state yet
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("HERDR_BIN_PATH", "NUCLEON_BIN", "NUCLEONIC_BIN")
+    }
     try:
-        subprocess.Popen(
-            [sys.executable, str(script), "--watch-bosses"],
+        subprocess.run(
+            [sys.executable, str(script), "--watch-bosses", "--daemonize"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
             cwd=str(pathlib.Path.home()),
+            env=env,
+            timeout=2.0,
+            check=False,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
 
 
@@ -806,8 +890,8 @@ def evaluate_stop(harness: str, pane_id: str, payload: dict[str, Any]) -> dict[s
         if blocked_subs:
             override_reason = (
                 f"Scoped worker/steered pane(s) blocked on a prompt: {', '.join(blocked_subs)}. "
-                f"Call `read_blocker(pane_id)` then `respond_to_blocker` (approve_once/deny/answer) "
-                f"if safe, or `escalate_to_user` if reserved."
+                f"Call `read_blocker(pane_id='all')` (or `read_blocker(pane_id)`), read the whole command, "
+                f"then `respond_to_blocker` (approve_once/deny/answer) only if safe, or `escalate_to_user` if reserved."
             )
         elif dead_subs:
             for dpid in dead_subs:

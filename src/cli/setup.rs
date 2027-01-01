@@ -15,15 +15,15 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Widget};
-use ratatui::Terminal;
 
 use crate::client::endpoint::{EndpointCatalog, SavedSshEndpoint};
 
@@ -590,29 +590,13 @@ impl SetupOptions {
         out.push_str("onboarding = false\n\n");
 
         out.push_str("[theme]\n");
-        out.push_str("name = \"terminal\"\n\n");
         if self.theme == ThemePreset::PureBlack {
+            out.push_str("name = \"obsidian\"\n\n");
             out.push_str("[theme.custom]\n");
-            out.push_str("# Pure-black canvas: colour belongs to status and provider icons.\n");
-            out.push_str("panel_bg = \"#000000\"\n");
-            out.push_str("sidebar_bg = \"#000000\"\n");
-            out.push_str("active_row_bg = \"#161618\"\n");
-            out.push_str("selection_bg = \"#26262a\"\n");
-            out.push_str("surface0 = \"#1b1b1d\"\n");
-            out.push_str("surface1 = \"#29292c\"\n");
-            out.push_str("surface_dim = \"#242426\"\n");
-            out.push_str("mauve = \"#b6b6b4\"\n");
-            out.push_str("accent = \"#9a9a9e\"\n");
-            out.push_str("text = \"#e2e2e0\"\n");
-            out.push_str("subtext0 = \"#b6b6b4\"\n");
-            out.push_str("overlay0 = \"#949494\"\n");
-            out.push_str("overlay1 = \"#bcbcbc\"\n");
-            out.push_str("blue = \"#e2e2e0\"\n");
-            out.push_str("green = \"#98bf86\"\n");
-            out.push_str("yellow = \"#e2b964\"\n");
-            out.push_str("red = \"#ec7a70\"\n");
-            out.push_str("teal = \"#7fb5b5\"\n");
-            out.push_str("peach = \"#da987b\"\n\n");
+            out.push_str("# Pure-black obsidian sidebar even on non-black terminal themes.\n");
+            out.push_str("sidebar_bg = \"#000000\"\n\n");
+        } else {
+            out.push_str("name = \"terminal\"\n\n");
         }
 
         out.push_str("[terminal]\n");
@@ -652,7 +636,7 @@ impl SetupOptions {
 
         out.push_str("[ui]\n");
         out.push_str("hide_tab_bar_when_single_tab = true\n");
-        out.push_str("accent = \"#9a9a9e\"\n");
+        out.push_str("accent = \"#d4d4d8\"\n");
         out.push_str("agent_panel_sort = \"priority\"\n");
         out.push_str("agent_panel_scope = \"all\"\n");
         out.push_str("status_indicators = \"symbols\"\n");
@@ -673,8 +657,8 @@ impl SetupOptions {
         out.push_str("rows = [\n");
         out.push_str("  [\"state_icon\", \"$session_title\"],\n");
         out.push_str("  [\n");
-        out.push_str("    { token = \"state_text\", bold = false, rules = [{ equals = \"needs me\", fg = \"#ec7a70\", bold = false }, { equals = \"done\", fg = \"#98bf86\" }, { equals = \"working\", fg = \"#b6b6b4\" }, { equals = \"idle\", hide = true }, { equals = \"unknown\", hide = true }] },\n");
-        out.push_str("    { token = \"$agent_icon\", fg = \"#b6b6b4\" },\n");
+        out.push_str("    { token = \"state_text\", bold = false, rules = [{ equals = \"needs me\", fg = \"#f06a64\", bold = false }, { equals = \"done\", fg = \"#7cc68d\" }, { equals = \"testing\", fg = \"#e5b567\" }, { equals = \"working\", fg = \"#94949c\" }, { equals = \"idle\", hide = true }, { equals = \"unknown\", hide = true }] },\n");
+        out.push_str("    { token = \"$agent_icon\", fg = \"#94949c\" },\n");
         out.push_str("  ],\n");
         out.push_str("  [\n");
         out.push_str("    { token = \"$pr\", fg = \"#ec7a70\", bold = false },\n");
@@ -2060,22 +2044,27 @@ impl SetupScreen {
     }
 
     fn render_live_preview(&self, area: Rect, buf: &mut Buffer, bg: Color) {
-        let claude_soft = Color::Rgb(179, 98, 71);
-        let codex_soft = Color::Rgb(198, 198, 197);
-        let agy_soft = Color::Rgb(75, 130, 209);
-        let surface = Color::Rgb(36, 36, 38);
-        let active_bg = Color::Rgb(22, 22, 24);
-        let accent = Color::Rgb(154, 154, 158);
+        let claude_soft = Color::Rgb(158, 122, 115);
+        let codex_soft = Color::Rgb(158, 158, 162);
+        let agy_soft = Color::Rgb(112, 136, 176);
+        let surface = Color::Rgb(28, 28, 33);
+        let active_bg = Color::Rgb(16, 16, 20);
+        let accent = Color::Rgb(212, 212, 216);
+        let amber = Color::Rgb(229, 181, 103);
+        let tag_fg = Color::Rgb(84, 84, 92);
 
         let mut lines: Vec<Line<'_>> = vec![
             Line::from(vec![
+                Span::styled("─", Style::default().fg(surface)),
                 Span::styled(
-                    "  Sessions",
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    " Sessions ",
+                    Style::default().fg(SUBTEXT).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("                     1 needs me", Style::default().fg(RED)),
+                Span::styled("──────────────", Style::default().fg(surface)),
+                Span::styled(" ● 1 needs me ", Style::default().fg(RED)),
+                Span::styled("─", Style::default().fg(surface)),
             ]),
-            Line::from(Span::styled("  Now 3", Style::default().fg(SUBTEXT))),
+            Line::raw(""),
             Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(RED)),
                 Span::styled("● ", Style::default().fg(RED)),
@@ -2083,40 +2072,48 @@ impl SetupScreen {
                     "Fix PDF export totals",
                     Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("      4m", Style::default().fg(MUTED)),
-            ]),
-            Line::from(vec![
-                Span::styled("▎   ", Style::default().fg(RED)),
-                Span::styled("needs me  ", Style::default().fg(RED)),
-                Span::styled("◆ ", Style::default().fg(CLAUDE_COL)),
-                Span::styled("opus", Style::default().fg(claude_soft)),
+                Span::styled("         4m", Style::default().fg(MUTED)),
             ]),
             Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(RED)),
-                Span::styled("› ", Style::default().fg(MUTED)),
+                Span::styled("1 ", Style::default().fg(tag_fg)),
+                Span::styled("needs me · ", Style::default().fg(RED)),
+                Span::styled("◆ ", Style::default().fg(CLAUDE_COL)),
+                Span::styled("opus", Style::default().fg(claude_soft)),
+                Span::styled("       billing", Style::default().fg(tag_fg)),
+            ]),
+            Line::from(vec![
+                Span::styled("▎   ", Style::default().fg(RED)),
+                Span::styled("› ", Style::default().fg(surface)),
                 Span::styled("Approve running tax test suite", Style::default().fg(MUTED)),
             ]),
             Line::raw(""),
             Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(accent)),
-                Span::styled("◐ ", Style::default().fg(TEXT)),
-                Span::styled("Calm sidebar polish", Style::default().fg(TEXT)),
-                Span::styled("        2m", Style::default().fg(MUTED)),
+                Span::styled("⠋ ", Style::default().fg(amber)),
+                Span::styled(
+                    "Calm sidebar polish",
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("           2m", Style::default().fg(MUTED)),
             ])
             .style(Style::default().bg(active_bg)),
             Line::from(vec![
-                Span::styled("▎   ", Style::default().fg(accent)),
-                Span::styled("working  ", Style::default().fg(SUBTEXT)),
+                Span::styled("▎ ", Style::default().fg(accent)),
+                Span::styled("2 ", Style::default().fg(tag_fg)),
+                Span::styled("testing ", Style::default().fg(amber)),
+                Span::styled("· ", Style::default().fg(MUTED)),
                 Span::styled("◆ ", Style::default().fg(CLAUDE_COL)),
                 Span::styled("sonnet", Style::default().fg(claude_soft)),
                 Span::styled(" / ", Style::default().fg(MUTED)),
                 Span::styled("✦ ", Style::default().fg(AGY_COL)),
                 Span::styled("pro", Style::default().fg(agy_soft)),
+                Span::styled("   nucleon", Style::default().fg(tag_fg)),
             ])
             .style(Style::default().bg(active_bg)),
             Line::raw(""),
             Line::from(vec![
-                Span::raw("  "),
+                Span::styled("▏ ", Style::default().fg(SAGE)),
                 Span::styled("✓ ", Style::default().fg(SAGE)),
                 Span::styled(
                     "Review webhook retries",
@@ -2124,13 +2121,16 @@ impl SetupScreen {
                 ),
             ]),
             Line::from(vec![
-                Span::raw("    "),
-                Span::styled("done  ", Style::default().fg(SAGE)),
+                Span::styled("▏ ", Style::default().fg(SAGE)),
+                Span::styled("3 ", Style::default().fg(tag_fg)),
+                Span::styled("done ", Style::default().fg(SAGE)),
+                Span::styled("· ", Style::default().fg(MUTED)),
                 Span::styled("◇ ", Style::default().fg(CODEX_COL)),
                 Span::styled("codex", Style::default().fg(codex_soft)),
+                Span::styled("         webhooks", Style::default().fg(tag_fg)),
             ]),
             Line::from(vec![
-                Span::raw("  "),
+                Span::styled("▏   ", Style::default().fg(SAGE)),
                 Span::styled("↳ ", Style::default().fg(SUBTEXT)),
                 Span::styled(
                     "Wait for CI then verify staging…",

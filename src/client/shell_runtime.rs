@@ -756,7 +756,7 @@ pub(super) fn finish_client_shell_input(
         query_host_terminal_theme();
     }
     sync_client_shell_keyboard_report_all(state)?;
-    let (replay, dispatch_repaint) = dispatch_client_shell_actions(
+    let (replay, mut dispatch_repaint) = dispatch_client_shell_actions(
         outcome.actions,
         endpoint_commands,
         endpoints,
@@ -764,6 +764,39 @@ pub(super) fn finish_client_shell_input(
         &mut state.detached_process_children,
         scheduled_activation,
     )?;
+    // Fast-path same-endpoint navigation when no remote handoff is in flight:
+    // send PaneFocus/WorkspaceFocus immediately on this turn rather than waiting
+    // for a second loop iteration after flushing stdout.
+    if pending_activation.is_none() {
+        let same_active = matches!(
+            scheduled_activation.as_ref(),
+            Some(ClientLoopEvent::ActivateEndpoint {
+                endpoint_id,
+                target: Some(_),
+                force: false,
+            }) if endpoints.active_id() == endpoint_id && endpoints.active_surface_available()
+        );
+        if same_active {
+            if let Some(ClientLoopEvent::ActivateEndpoint {
+                target: Some(target),
+                ..
+            }) = scheduled_activation.take()
+            {
+                if let Some(shell) = state.shell.as_mut() {
+                    let actions = shell.focus_endpoint_target(target);
+                    let (_, fast_repaint) = dispatch_client_shell_actions(
+                        actions,
+                        endpoint_commands,
+                        endpoints,
+                        Some(shell),
+                        &mut state.detached_process_children,
+                        scheduled_activation,
+                    )?;
+                    dispatch_repaint |= fast_repaint;
+                }
+            }
+        }
+    }
     let frame = if dispatch_repaint {
         state
             .shell

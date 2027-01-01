@@ -688,6 +688,8 @@ pub(super) struct ClientTabCloseConfirmation {
     pub(super) pane_id: Option<String>,
     pub(super) tab_id: String,
     pub(super) workspace: WorkspaceNavigationTarget,
+    /// True when opened from a cross-endpoint sidebar row rather than the active pane.
+    pub(super) allow_inactive_endpoint: bool,
 }
 
 #[derive(Debug)]
@@ -1033,6 +1035,9 @@ pub(crate) struct ClientShellState {
     pub(super) hovered_agent_note: Option<(ClientEndpointId, String)>,
     /// Sidebar machine row currently under the pointer (subtle hover highlight).
     pub(super) hovered_machine: Option<ClientEndpointId>,
+    /// Current animation frame for active `working` / `testing` session spinners.
+    pub(super) spinner_frame: usize,
+    pub(super) next_spinner_tick: Option<std::time::Instant>,
     pub(super) tab_scroll: usize,
     pub(super) mobile_switcher_scroll: usize,
     pub(super) reveal_focused_workspace: bool,
@@ -1225,6 +1230,8 @@ impl ClientShellState {
             hovered_agent: None,
             hovered_agent_note: None,
             hovered_machine: None,
+            spinner_frame: 0,
+            next_spinner_tick: None,
             tab_scroll: 0,
             mobile_switcher_scroll: 0,
             reveal_focused_workspace: true,
@@ -1497,6 +1504,7 @@ impl ClientShellState {
         }
         self.active_snapshot_generation = generation;
         self.role_bar = self.role_bar_needed(&snapshot);
+        self.role_bar_synced = self.role_bar;
         self.graphics.set_scope(&graphics_scope);
         let command_bindings_changed = self.snapshot.as_ref().is_none_or(|current| {
             current.commands.len() != snapshot.commands.len()
@@ -2049,6 +2057,48 @@ impl ClientShellState {
         false
     }
 
+    pub(crate) fn tick_spinner(&mut self, now: std::time::Instant) -> bool {
+        const SPINNER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+        if !self.config.agent_first_sidebar
+            || (self.sidebar_collapsed
+                && self.config.sidebar_collapsed_mode == SidebarCollapsedModeConfig::Hidden)
+        {
+            self.next_spinner_tick = None;
+            return false;
+        }
+        let has_spinning_agent = self.endpoints.iter().any(|endpoint| {
+            endpoint.status == ClientEndpointStatus::Online
+                && endpoint.snapshot.as_deref().is_some_and(|snapshot| {
+                    snapshot.agents.iter().any(|agent| {
+                        let row = self.triage.row_state(&endpoint.endpoint_id, agent);
+                        row.testing
+                            || (row.status == crate::api::schema::AgentStatus::Working
+                                && !row.background)
+                    })
+                })
+        }) || self.snapshot.as_deref().is_some_and(|snapshot| {
+            self.endpoints.len() <= 1
+                && snapshot.agents.iter().any(|agent| {
+                    let row = self.triage.row_state(&self.active_endpoint_id, agent);
+                    row.testing
+                        || (row.status == crate::api::schema::AgentStatus::Working
+                            && !row.background)
+                })
+        });
+        if !has_spinning_agent {
+            self.next_spinner_tick = None;
+            return false;
+        }
+        if let Some(deadline) = self.next_spinner_tick {
+            if now < deadline {
+                return false;
+            }
+        }
+        self.spinner_frame = self.spinner_frame.wrapping_add(1);
+        self.next_spinner_tick = Some(now + SPINNER_INTERVAL);
+        true
+    }
+
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
         let default = if self.quick_ask_is_streaming() {
             std::time::Duration::from_millis(30)
@@ -2058,6 +2108,7 @@ impl ClientShellState {
         self.selection_autoscroll_deadline
             .into_iter()
             .chain(self.selection_repaint_deadline)
+            .chain(self.next_spinner_tick)
             .min()
             .map(|deadline| deadline.saturating_duration_since(now).min(default))
             .unwrap_or(default)

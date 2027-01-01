@@ -13,6 +13,8 @@ pub(super) fn render_collapsed_icon_rail(
     config: &ClientShellConfig,
     triage: &TriageState,
     hovered_agent: Option<&(ClientEndpointId, String)>,
+    pending_agent_focus: Option<(&ClientEndpointId, &str)>,
+    spinner_frame: usize,
     hits: &mut ShellHitMap,
 ) {
     use crate::api::schema::AgentStatus;
@@ -20,10 +22,15 @@ pub(super) fn render_collapsed_icon_rail(
         return;
     }
     let palette = &config.palette;
-    let rows = agent_rows(endpoints, active_endpoint_id, config, triage);
+    let mut rows = agent_rows(endpoints, active_endpoint_id, config, triage);
+    apply_optimistic_focus(&mut rows, pending_agent_focus);
     let top_y = area.y.saturating_add(u16::from(area.height > 2));
     let avail = area.bottom().saturating_sub(top_y) as usize;
-    let step: u16 = if rows.len().saturating_mul(2) <= avail { 2 } else { 1 };
+    let step: u16 = if rows.len().saturating_mul(2) <= avail {
+        2
+    } else {
+        1
+    };
     let mut y = top_y;
     for row in rows {
         if y >= area.bottom() {
@@ -35,7 +42,7 @@ pub(super) fn render_collapsed_icon_rail(
         let row_bg = if row.agent.focused {
             Some(palette.active_row_bg)
         } else if hovered {
-            Some(ratatui::style::Color::Rgb(14, 14, 16))
+            Some(ratatui::style::Color::Rgb(11, 11, 14))
         } else {
             None
         };
@@ -47,7 +54,7 @@ pub(super) fn render_collapsed_icon_rail(
             None => style,
         };
 
-        // Left focus / blocked rail
+        // Left focus / blocked / done / testing rail
         if row.agent.status == AgentStatus::Blocked {
             put_text(
                 buffer,
@@ -55,7 +62,11 @@ pub(super) fn render_collapsed_icon_rail(
                 y,
                 1,
                 "▎",
-                with_bg(Style::default().fg(palette.red).add_modifier(Modifier::BOLD)),
+                with_bg(
+                    Style::default()
+                        .fg(palette.red)
+                        .add_modifier(Modifier::BOLD),
+                ),
             );
         } else if row.agent.focused {
             put_text(
@@ -65,6 +76,24 @@ pub(super) fn render_collapsed_icon_rail(
                 1,
                 "▎",
                 with_bg(Style::default().fg(palette.accent)),
+            );
+        } else if row.agent.status == AgentStatus::Done && !row.agent.seen {
+            put_text(
+                buffer,
+                rect.x,
+                y,
+                1,
+                "▏",
+                with_bg(Style::default().fg(palette.green)),
+            );
+        } else if row.agent.testing {
+            put_text(
+                buffer,
+                rect.x,
+                y,
+                1,
+                "▏",
+                with_bg(Style::default().fg(palette.yellow)),
             );
         }
 
@@ -84,14 +113,26 @@ pub(super) fn render_collapsed_icon_rail(
         };
         put_text(buffer, rect.x + 2, y, 1, logo_glyph, with_bg(logo_style));
 
-        // Crisp status dot at column +4 (leaves col +3 blank for full-width PUA logo)
+        // Crisp status dot / animated spinner at column +4 (leaves col +3 blank for full-width PUA logo)
         if rect.width >= 5 {
             let (st_glyph, st_color) = if row.stale {
                 ("·", palette.overlay0)
+            } else if row.agent.status == AgentStatus::Blocked {
+                (
+                    status_icon(row.agent.status, config.status_indicators),
+                    palette.red,
+                )
+            } else if row.agent.testing {
+                (super::spinner_glyph(spinner_frame), palette.yellow)
             } else if row.agent.seen {
-                ("✓", palette.subtext0)
+                ("✓", palette.overlay0)
             } else if row.agent.background {
                 ("◌", palette.overlay0)
+            } else if row.agent.status == AgentStatus::Working {
+                (
+                    super::spinner_glyph(spinner_frame),
+                    status_color(row.agent.status, palette),
+                )
             } else if row.agent.status == AgentStatus::Idle {
                 ("·", palette.surface1)
             } else {
@@ -169,16 +210,27 @@ pub(super) fn render_expanded(
     triage: &TriageState,
     hovered_agent: Option<&(ClientEndpointId, String)>,
     hovered_agent_note: Option<&(ClientEndpointId, String)>,
+    pending_agent_focus: Option<(&ClientEndpointId, &str)>,
+    show_claude_account_tags: bool,
+    spinner_frame: usize,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
 ) {
-    let rows = agent_rows(endpoints, active_endpoint_id, config, triage);
+    let mut rows = agent_rows(endpoints, active_endpoint_id, config, triage);
+    apply_optimistic_focus(&mut rows, pending_agent_focus);
+    super::agent_sidebar::assign_context_tags(&mut rows, |row| &mut row.agent);
+    super::agent_sidebar::strip_single_account_tags(
+        &mut rows,
+        show_claude_account_tags,
+        |row| &mut row.agent,
+    );
     let summary = super::agent_sidebar::attention_summary(rows.iter().map(|r| &r.agent));
     if !super::agent_sidebar::render_agent_panel_header(
         buffer,
         area,
         agent_view_label,
         summary,
+        spinner_frame,
         config,
         hits,
     ) {
@@ -216,6 +268,7 @@ pub(super) fn render_expanded(
                 slot,
                 hovered,
                 note_hovered,
+                spinner_frame,
                 config,
             ) {
                 hits.agent_note_rows.push((
@@ -251,7 +304,7 @@ fn render_compact_endpoint_row(
     let bg = if row.agent.focused {
         palette.active_row_bg
     } else if hovered {
-        ratatui::style::Color::Rgb(14, 14, 16)
+        ratatui::style::Color::Rgb(11, 11, 14)
     } else {
         palette.sidebar_bg
     };
@@ -372,6 +425,25 @@ struct EndpointAgentRow {
     machine_label: String,
     stale: bool,
     agent: super::agent_sidebar::AgentRow,
+}
+
+fn apply_optimistic_focus(
+    rows: &mut [EndpointAgentRow],
+    pending: Option<(&ClientEndpointId, &str)>,
+) {
+    let Some((pending_ep, pending_pane)) = pending else {
+        return;
+    };
+    if !rows
+        .iter()
+        .any(|row| &row.endpoint_id == pending_ep && row.agent.pane_id == pending_pane)
+    {
+        return;
+    }
+    for row in rows {
+        row.agent.focused =
+            &row.endpoint_id == pending_ep && row.agent.pane_id == pending_pane;
+    }
 }
 
 fn agent_rows(

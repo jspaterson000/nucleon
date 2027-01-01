@@ -444,8 +444,8 @@ impl PtyInputGuard {
 pub(crate) mod unix_image_files;
 #[cfg(unix)]
 pub(crate) use unix_common::{
-    begin_cli_output, end_cli_output, forward_remote_bridge_stdio, ignore_server_hangup,
-    local_stream_peer_description, spawn_server_signal_monitor, RemoteBridgeWake,
+    RemoteBridgeWake, begin_cli_output, end_cli_output, forward_remote_bridge_stdio,
+    ignore_server_hangup, local_stream_peer_description, spawn_server_signal_monitor,
 };
 
 mod client_state;
@@ -592,6 +592,467 @@ pub(crate) fn is_pane_shell_process_name(name: &str) -> bool {
             | "powershell"
             | "cmd"
     )
+}
+
+/// Returns `true` when `argv` belongs to a detached Nucleon/Herdr background
+/// server or watcher daemon (`herdr server`, `nucleon-titles`, `--watch-bosses`,
+/// `--handoff-import`) that must never be torn down when a single pane closes.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn argv_is_protected_nucleon_daemon(argv: &[String]) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+    let cmd = normalized_process_name(&argv[0]);
+    if matches!(cmd.as_str(), "herdr" | "nucleon" | "nucleonic")
+        && argv
+            .get(1)
+            .is_some_and(|arg| arg == "server" || arg == "--handoff-import")
+    {
+        return true;
+    }
+    if argv.iter().any(|arg| {
+        let base = normalized_process_name(arg);
+        matches!(
+            base.as_str(),
+            "nucleon-titles" | "herdr-titles" | "nucleonic-titles"
+        ) || arg == "--watch-bosses"
+    }) {
+        return true;
+    }
+    false
+}
+
+/// Collect every process belonging to a pane's POSIX session PLUS every live
+/// recursive `ppid` descendant of `child_pid` or any session member, pruning
+/// any protected daemon process (and its subtree).
+///
+/// Agents frequently spawn tool subshells, test runners, or MCP servers in a
+/// fresh PTY / `setsid()` session. Matching `getsid()` alone misses those
+/// children and leaves orphans running after the pane closes; walking `ppid`
+/// descendants catches them while never touching PID 1, `self_pid`, or
+/// protected Nucleon servers/watchers.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn collect_session_and_descendant_pids_excluding(
+    child_pid: u32,
+    session_pids: &[u32],
+    ppid_pairs: &[(u32, u32)],
+    self_pid: u32,
+    mut is_protected: impl FnMut(u32) -> bool,
+) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    if child_pid == 0 {
+        return Vec::new();
+    }
+
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, ppid) in ppid_pairs {
+        if pid > 1 && pid != self_pid && ppid > 0 && pid != ppid {
+            children_by_parent.entry(ppid).or_default().push(pid);
+        }
+    }
+
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut skipped: HashSet<u32> = HashSet::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    let mut try_enqueue = |pid: u32,
+                           visited: &mut HashSet<u32>,
+                           skipped: &mut HashSet<u32>,
+                           queue: &mut VecDeque<u32>| {
+        if pid <= 1 || pid == self_pid || visited.contains(&pid) || skipped.contains(&pid) {
+            return;
+        }
+        if pid != child_pid && is_protected(pid) {
+            skipped.insert(pid);
+            return;
+        }
+        visited.insert(pid);
+        queue.push_back(pid);
+    };
+
+    try_enqueue(child_pid, &mut visited, &mut skipped, &mut queue);
+    for &pid in session_pids {
+        try_enqueue(pid, &mut visited, &mut skipped, &mut queue);
+    }
+
+    while let Some(parent) = queue.pop_front() {
+        if let Some(children) = children_by_parent.get(&parent) {
+            for &child in children {
+                try_enqueue(child, &mut visited, &mut skipped, &mut queue);
+            }
+        }
+    }
+
+    // Only keep `child_pid` if it actually appeared in `session_pids` or `ppid_pairs`
+    // (or if `session_pids` and `ppid_pairs` were both empty, let caller decide).
+    let live_known: HashSet<u32> = session_pids
+        .iter()
+        .copied()
+        .chain(ppid_pairs.iter().map(|&(pid, _)| pid))
+        .collect();
+    if !live_known.is_empty() && !live_known.contains(&child_pid) {
+        visited.remove(&child_pid);
+    }
+
+    let mut out: Vec<u32> = visited.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn collect_session_and_descendant_pids(
+    child_pid: u32,
+    session_pids: &[u32],
+    ppid_pairs: &[(u32, u32)],
+    self_pid: u32,
+) -> Vec<u32> {
+    collect_session_and_descendant_pids_excluding(child_pid, session_pids, ppid_pairs, self_pid, |_| {
+        false
+    })
+}
+
+/// Returns `true` when `argv` represents a live test runner invocation (such as
+/// `cargo test`, `cargo nextest`, `pytest`, `vitest`, `jest`, `pnpm ... test`,
+/// `node --test`, `go test`, `xcodebuild test`, etc.), unwrapping common
+/// launchers (`env`, `timeout`, `npx`, `uv run`, `mise exec`, `compute run --`).
+///
+/// Explicitly rejects shells, editors, search tools, git, and agent binaries so
+/// incidental arguments containing the word "test" never false-trigger.
+pub(crate) fn argv_is_test_runner(argv: &[String]) -> bool {
+    let slices: Vec<&str> = argv.iter().map(String::as_str).collect();
+    tokens_are_test_runner(&slices, 0)
+}
+
+fn tokens_are_test_runner(tokens: &[&str], depth: u8) -> bool {
+    if depth >= 6 || tokens.is_empty() {
+        return false;
+    }
+
+    // Skip leading shell-style VAR=VALUE assignments.
+    let mut i = 0;
+    while i < tokens.len() && is_env_assignment(tokens[i]) {
+        i += 1;
+    }
+    let rest = &tokens[i..];
+    let Some((first, args)) = rest.split_first() else {
+        return false;
+    };
+    let bin = normalized_process_name(first);
+
+    // Never classify agent CLIs, shells, search tools, VCS, or editors as test runners.
+    if matches!(
+        bin.as_str(),
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "fish"
+            | "ksh"
+            | "mksh"
+            | "csh"
+            | "tcsh"
+            | "pwsh"
+            | "powershell"
+            | "cmd"
+            | "claude"
+            | "codex"
+            | "agy"
+            | "antigravity"
+            | "opencode"
+            | "cursor"
+            | "herdr"
+            | "nucleon"
+            | "nucleon-mcp"
+            | "nucleon-titles"
+            | "git"
+            | "rg"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "ag"
+            | "fd"
+            | "find"
+            | "vim"
+            | "nvim"
+            | "vi"
+            | "nano"
+            | "emacs"
+            | "less"
+            | "cat"
+            | "head"
+            | "tail"
+            | "sed"
+            | "awk"
+            | "ls"
+            | "tailscale"
+            | "ssh"
+            | "scp"
+            | "rsync"
+            | "curl"
+            | "wget"
+            | "sleep"
+            | "tail-f"
+    ) {
+        return false;
+    }
+
+    // Transparent wrappers: peel off wrapper flags and recurse on the wrapped command.
+    match bin.as_str() {
+        "env" => {
+            let mut idx = 0;
+            while idx < args.len() {
+                let tok = args[idx];
+                if tok == "--" {
+                    idx += 1;
+                    break;
+                }
+                if matches!(tok, "-u" | "--unset" | "-C" | "--chdir") {
+                    idx = (idx + 2).min(args.len());
+                    continue;
+                }
+                if tok.starts_with('-') || is_env_assignment(tok) {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            return tokens_are_test_runner(&args[idx..], depth + 1);
+        }
+        "timeout" | "gtimeout" => {
+            let mut idx = 0;
+            while idx < args.len() && args[idx].starts_with('-') {
+                let takes_val = matches!(args[idx], "-k" | "-s" | "--kill-after" | "--signal");
+                idx += if takes_val { 2 } else { 1 };
+            }
+            // Skip the duration positional argument.
+            if idx < args.len() {
+                idx += 1;
+            }
+            return tokens_are_test_runner(&args[idx..], depth + 1);
+        }
+        "nice" | "nohup" | "time" | "caffeinate" | "ionice" => {
+            let mut idx = 0;
+            while idx < args.len() && args[idx].starts_with('-') {
+                let takes_val = matches!(args[idx], "-n" | "-t" | "-w" | "-c");
+                idx += if takes_val { 2 } else { 1 };
+            }
+            return tokens_are_test_runner(&args[idx..], depth + 1);
+        }
+        "npx" | "pnpx" | "bunx" => {
+            let mut idx = 0;
+            while idx < args.len() && args[idx].starts_with('-') {
+                let takes_val = matches!(args[idx], "-p" | "--package" | "-c" | "--call");
+                idx += if takes_val { 2 } else { 1 };
+            }
+            return tokens_are_test_runner(&args[idx..], depth + 1);
+        }
+        "compute" => {
+            if let Some(pos) = args.iter().position(|&t| t == "--") {
+                return tokens_are_test_runner(&args[pos + 1..], depth + 1);
+            }
+            if let Some(pos) = args.iter().position(|&t| t == "--sh") {
+                if let Some(&cmd) = args.get(pos + 1) {
+                    return single_command_line_is_test_runner(cmd, depth + 1);
+                }
+            }
+            return false;
+        }
+        "mise" => {
+            if let Some(pos) = args.iter().position(|&t| t == "--") {
+                return tokens_are_test_runner(&args[pos + 1..], depth + 1);
+            }
+            return false;
+        }
+        "uv" => {
+            if args.first().copied() == Some("run") {
+                let mut idx = 1;
+                while idx < args.len() && args[idx].starts_with('-') {
+                    let takes_val = matches!(
+                        args[idx],
+                        "--with" | "-w" | "--python" | "-p" | "--directory" | "--project"
+                    );
+                    idx += if takes_val { 2 } else { 1 };
+                }
+                return tokens_are_test_runner(&args[idx..], depth + 1);
+            }
+            return false;
+        }
+        "poetry" | "pipenv" | "bundle" => {
+            if matches!(args.first().copied(), Some("run" | "exec")) {
+                return tokens_are_test_runner(&args[1..], depth + 1);
+            }
+            return false;
+        }
+        _ => {}
+    }
+
+    // Dedicated test runner binaries.
+    if matches!(
+        bin.as_str(),
+        "pytest"
+            | "py.test"
+            | "vitest"
+            | "jest"
+            | "mocha"
+            | "ava"
+            | "rspec"
+            | "phpunit"
+            | "ctest"
+            | "cargo-nextest"
+            | "nextest"
+            | "tox"
+            | "nox"
+            | "bats"
+            | "gotestsum"
+            | "tparse"
+    ) {
+        return true;
+    }
+
+    // Subcommand-driven toolchains & package managers.
+    match bin.as_str() {
+        "playwright" => args.iter().any(|&a| a == "test"),
+        "cypress" => args.iter().any(|&a| matches!(a, "run" | "open")),
+        "cargo" => first_subcommand(args, &["-C", "--manifest-path", "--config", "--target-dir"])
+            .is_some_and(|sub| matches!(sub, "test" | "nextest")),
+        "go" | "swift" | "dotnet" | "mix" | "deno" => {
+            first_subcommand(args, &["-C", "--package-path", "--configuration"]) == Some("test")
+        }
+        "zig" => {
+            let sub = first_subcommand(args, &[]);
+            sub == Some("test") || (sub == Some("build") && args.iter().any(|&a| a == "test"))
+        }
+        "xcodebuild" => args
+            .iter()
+            .any(|&a| matches!(a, "test" | "test-without-building" | "build-for-testing")),
+        "just" => first_subcommand(args, &["-f", "--justfile", "-d", "--working-directory"])
+            .is_some_and(|sub| sub == "test" || sub.starts_with("test-") || sub.ends_with("-test")),
+        "make" | "gmake" => args.iter().any(|&a| a == "test" || a == "check"),
+        "mvn" | "mvnw" | "gradle" | "gradlew" => args.iter().any(|&a| {
+            a == "test" || a == "testClasses" || a == "integrationTest" || a.ends_with(":test")
+        }),
+        "pnpm" | "npm" | "yarn" | "bun" | "turbo" => js_package_manager_is_test(args),
+        "node" | "nodejs" | "tsx" => {
+            if args.iter().any(|&a| a == "--test") {
+                return true;
+            }
+            args.iter()
+                .find(|a| !a.starts_with('-'))
+                .is_some_and(|script| {
+                    let name = normalized_process_name(script);
+                    matches!(
+                        name.as_str(),
+                        "vitest" | "jest" | "mocha" | "ava" | "playwright" | "cypress"
+                    ) || script.contains("/node_modules/vitest/")
+                        || script.contains("/node_modules/jest/")
+                        || script.contains("/node_modules/mocha/")
+                        || script.contains("/node_modules/@playwright/")
+                })
+        }
+        name if name == "python" || name == "python3" || name.starts_with("python3.") => {
+            if let Some(pos) = args.iter().position(|&a| a == "-m") {
+                if let Some(&module) = args.get(pos + 1) {
+                    return matches!(module, "pytest" | "unittest" | "nose" | "nose2" | "doctest");
+                }
+            }
+            args.iter()
+                .find(|a| !a.starts_with('-'))
+                .is_some_and(|script| {
+                    matches!(
+                        normalized_process_name(script).as_str(),
+                        "pytest" | "py.test" | "tox" | "nox"
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn first_subcommand<'a>(args: &[&'a str], flags_with_value: &[&str]) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i];
+        if tok == "--" {
+            return None;
+        }
+        if flags_with_value.contains(&tok) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') || tok.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        return Some(tok);
+    }
+    None
+}
+
+fn js_package_manager_is_test(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i];
+        if tok == "--" {
+            break;
+        }
+        if matches!(
+            tok,
+            "--filter"
+                | "-F"
+                | "-C"
+                | "--dir"
+                | "--prefix"
+                | "--workspace"
+                | "-w"
+                | "--cwd"
+                | "--config"
+        ) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if matches!(tok, "run" | "exec") {
+            i += 1;
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if lower == "test"
+            || lower.starts_with("test:")
+            || lower.starts_with("test-")
+            || lower.ends_with(":test")
+            || matches!(
+                lower.as_str(),
+                "vitest" | "jest" | "mocha" | "ava" | "playwright" | "e2e"
+            )
+        {
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
+fn single_command_line_is_test_runner(cmdline: &str, depth: u8) -> bool {
+    // Only inspect single commands (not chained multi-step shell scripts where an
+    // earlier lint/build step might still be running).
+    if cmdline.contains("&&")
+        || cmdline.contains("||")
+        || cmdline.contains(';')
+        || cmdline.contains('\n')
+    {
+        return false;
+    }
+    let words: Vec<&str> = cmdline.split_whitespace().collect();
+    tokens_are_test_runner(&words, depth)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -927,6 +1388,126 @@ mod tests {
             read_limited_reader(input, 16).expect("limited read"),
             LimitedRead::Complete(b"image".to_vec())
         );
+    }
+
+    #[test]
+    fn collect_session_and_descendant_pids_catches_setsid_children_and_skips_server() {
+        // Shell 100 -> agent 101 (same session) -> setsid tool shell 200 -> vitest 201
+        // Unrelated daemon 300 (ppid 1) and server 50 must never be included.
+        let session_pids = [100, 101];
+        let ppid_pairs = [
+            (50, 1),
+            (100, 50),
+            (101, 100),
+            (200, 101),
+            (201, 200),
+            (300, 1),
+            (301, 300),
+        ];
+        assert_eq!(
+            collect_session_and_descendant_pids(100, &session_pids, &ppid_pairs, 50),
+            vec![100, 101, 200, 201]
+        );
+        // Even if the shell leader 100 already exited, still collect its live orphans.
+        let after_shell_exit = [(101, 100), (200, 101), (300, 1)];
+        assert_eq!(
+            collect_session_and_descendant_pids(100, &[], &after_shell_exit, 50),
+            vec![101, 200]
+        );
+    }
+
+    #[test]
+    fn protected_nucleon_daemons_and_subtrees_are_excluded_from_pane_teardown() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(argv_is_protected_nucleon_daemon(&to_vec(&[
+            "/usr/local/bin/herdr",
+            "server"
+        ])));
+        assert!(argv_is_protected_nucleon_daemon(&to_vec(&[
+            "python3",
+            "/Users/dev/.local/bin/nucleon-titles",
+            "--watch-bosses"
+        ])));
+        assert!(!argv_is_protected_nucleon_daemon(&to_vec(&[
+            "cargo", "test"
+        ])));
+
+        // Pane shell 100 -> mcp 110 -> detached watcher 120 -> child 121
+        // Pane shell 100 -> nested server 130 -> pane 131
+        // Pane shell 100 -> test runner 140
+        let pids = collect_session_and_descendant_pids_excluding(
+            100,
+            &[100, 110, 140],
+            &[(100, 50), (110, 100), (120, 110), (121, 120), (130, 100), (131, 130), (140, 100)],
+            50,
+            |pid| pid == 120 || pid == 130,
+        );
+        assert_eq!(pids, vec![100, 110, 140]);
+    }
+
+    #[test]
+    fn argv_is_test_runner_matches_real_runners_and_rejects_noise() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        for positive in [
+            &["cargo", "test", "--lib"][..],
+            &["cargo", "+nightly", "nextest", "run"][..],
+            &["pytest", "tests/test_api.py"][..],
+            &["python3", "-m", "pytest", "-q"][..],
+            &["python3.14", "-m", "unittest"][..],
+            &["pnpm", "--filter", "@acme/api", "test"][..],
+            &["npm", "run", "test:unit"][..],
+            &["node", "--test", "scripts/unit.test.mjs"][..],
+            &[
+                "/opt/homebrew/bin/node",
+                "/repo/node_modules/.bin/vitest",
+                "run",
+            ][..],
+            &[
+                "compute",
+                "run",
+                "--",
+                "pnpm",
+                "--filter",
+                "@acme/web",
+                "test",
+            ][..],
+            &[
+                "compute",
+                "run",
+                "--",
+                "node",
+                "--test",
+                "scripts/foo.test.mjs",
+            ][..],
+            &["go", "test", "./..."][..],
+            &["xcodebuild", "-scheme", "App", "test"][..],
+            &["just", "test"][..],
+            &["env", "RUST_LOG=debug", "cargo", "test"][..],
+            &["uv", "run", "pytest"][..],
+        ] {
+            assert!(
+                argv_is_test_runner(&to_vec(positive)),
+                "expected test runner: {positive:?}"
+            );
+        }
+
+        for negative in [
+            &["-zsh"][..],
+            &["claude", "--resume", "abc"][..],
+            &["agy"][..],
+            &["git", "commit", "-m", "add cargo test"][..],
+            &["rg", "cargo test", "src/"][..],
+            &["pnpm", "--filter", "@acme/api", "lint"][..],
+            &["pnpm", "--filter", "@acme/api", "typecheck"][..],
+            &["node", "scripts/check-sizes.mjs"][..],
+            &["compute", "run", "--", "pnpm", "docs:check"][..],
+            &["vim", "foo.test.ts"][..],
+        ] {
+            assert!(
+                !argv_is_test_runner(&to_vec(negative)),
+                "expected non-test command: {negative:?}"
+            );
+        }
     }
 }
 

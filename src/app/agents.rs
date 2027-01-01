@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use super::{terminal_targets::TerminalTargetError, App};
+use super::{App, terminal_targets::TerminalTargetError};
 use crate::api::schema::AgentStartParams;
 
 const DEFAULT_AGENT_START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -379,10 +379,20 @@ impl App {
             return None;
         }
         let mut pane = self.pane_metadata(ws_idx, pane_id)?;
+        let tab_running_test = terminal.running_test
+            || ws.find_tab_index_for_pane(pane_id).is_some_and(|tab_idx| {
+                ws.tabs[tab_idx].panes.values().any(|sibling| {
+                    self.state
+                        .terminals
+                        .get(&sibling.attached_terminal_id)
+                        .is_some_and(|t| t.running_test)
+                })
+            });
         set_activity_token(
             &mut pane.tokens,
             terminal.background_work
                 && pane.agent_status == crate::api::schema::AgentStatus::Working,
+            tab_running_test && pane.agent_status != crate::api::schema::AgentStatus::Blocked,
         );
         Some(crate::api::schema::AgentInfo {
             terminal_id: pane.terminal_id,
@@ -425,14 +435,25 @@ impl App {
     }
 }
 
-/// The detector owns `activity=background`. Older helpers also report it, a poll
-/// late and for up to their token's lifetime, so their value is dropped here.
-fn set_activity_token(tokens: &mut std::collections::HashMap<String, String>, background: bool) {
+/// The server owns `activity=testing` and `activity=background`. Older helpers
+/// also report `background` a poll late, so stale values are cleared here while
+/// preserving unrelated custom `activity` tokens.
+fn set_activity_token(
+    tokens: &mut std::collections::HashMap<String, String>,
+    background: bool,
+    testing: bool,
+) {
     const TOKEN: &str = "activity";
     const BACKGROUND: &str = "background";
-    if background {
+    const TESTING: &str = "testing";
+    if testing {
+        tokens.insert(TOKEN.to_owned(), TESTING.to_owned());
+    } else if background {
         tokens.insert(TOKEN.to_owned(), BACKGROUND.to_owned());
-    } else if tokens.get(TOKEN).is_some_and(|value| value == BACKGROUND) {
+    } else if tokens
+        .get(TOKEN)
+        .is_some_and(|value| value == BACKGROUND || value == TESTING)
+    {
         tokens.remove(TOKEN);
     }
 }
@@ -500,17 +521,20 @@ mod tests {
     #[test]
     fn the_detector_owns_the_background_activity_token() {
         let mut tokens = std::collections::HashMap::from([("model".to_owned(), "opus".to_owned())]);
-        set_activity_token(&mut tokens, true);
+        set_activity_token(&mut tokens, true, false);
         assert_eq!(
             tokens.get("activity").map(String::as_str),
             Some("background")
         );
+        // Active test runs supersede background work and clear cleanly once done.
+        set_activity_token(&mut tokens, true, true);
+        assert_eq!(tokens.get("activity").map(String::as_str), Some("testing"));
         // A late helper report must not outlive the detector's own verdict.
-        set_activity_token(&mut tokens, false);
+        set_activity_token(&mut tokens, false, false);
         assert_eq!(tokens.get("activity"), None);
         // Other uses of the token, and other tokens, are left alone.
         tokens.insert("activity".to_owned(), "deploying".to_owned());
-        set_activity_token(&mut tokens, false);
+        set_activity_token(&mut tokens, false, false);
         assert_eq!(tokens.len(), 2);
     }
 

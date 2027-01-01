@@ -1064,6 +1064,156 @@ impl ClientShellState {
         outcome.repaint = true;
     }
 
+    pub(super) fn request_agent_session_close(
+        &mut self,
+        endpoint_id: ClientEndpointId,
+        workspace_id: String,
+        tab_id: String,
+        pane_id: String,
+        outcome: &mut ClientShellInput,
+    ) {
+        let info = self.endpoint_snapshot(&endpoint_id).and_then(|snapshot| {
+            let workspace = snapshot
+                .workspaces
+                .iter()
+                .find(|w| w.workspace_id == workspace_id)?;
+            let tabs_in_workspace = snapshot
+                .tabs
+                .iter()
+                .filter(|t| t.workspace_id == workspace_id)
+                .count();
+            let tab_pane_count = snapshot
+                .panes
+                .iter()
+                .filter(|p| p.tab_id == tab_id && p.workspace_id == workspace_id)
+                .count();
+            let agent = snapshot.agents.iter().find(|a| a.pane_id == pane_id);
+            let session_title = agent
+                .and_then(|a| {
+                    self.triage
+                        .resolve(&endpoint_id, a)
+                        .name
+                        .or_else(|| {
+                            super::triage::token_value(&a.tokens, "session_title")
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| a.title.clone())
+                })
+                .unwrap_or_else(|| workspace.label.clone());
+            Some((tabs_in_workspace, tab_pane_count, session_title))
+        });
+        let Some((tabs_in_workspace, tab_pane_count, session_title)) = info else {
+            self.receive_endpoint_unavailable("Close target changed; try closing it again".into());
+            outcome.repaint = true;
+            return;
+        };
+
+        if tabs_in_workspace > 1 {
+            // Only close this session's tab so sibling sessions in the workspace stay alive.
+            if self.config.confirm_close {
+                let Some(workspace) = self.navigation_target(&endpoint_id, &workspace_id) else {
+                    self.receive_endpoint_unavailable(
+                        "Close target changed; try closing it again".into(),
+                    );
+                    outcome.repaint = true;
+                    return;
+                };
+                let panes = if tab_pane_count == 1 {
+                    "1 pane".to_owned()
+                } else {
+                    format!("{tab_pane_count} panes")
+                };
+                let machine_suffix = (endpoint_id != self.active_endpoint_id)
+                    .then(|| {
+                        self.endpoints
+                            .iter()
+                            .find(|ep| ep.endpoint_id == endpoint_id)
+                            .map(super::endpoint_sidebar::machine_name)
+                    })
+                    .flatten()
+                    .map(|name| format!(" ({name})"))
+                    .unwrap_or_default();
+                self.overlay = Some(ClientShellOverlay::ConfirmClose(
+                    ClientConfirmCloseOverlay {
+                        endpoint_id,
+                        workspace_id,
+                        close_group: false,
+                        tab_target: Some(ClientTabCloseConfirmation {
+                            tab_id,
+                            workspace,
+                            pane_id: None,
+                            allow_inactive_endpoint: true,
+                        }),
+                        title: "Close session?".to_owned(),
+                        detail: format!(
+                            "{session_title}{machine_suffix} · {panes} · stops processes"
+                        ),
+                    },
+                ));
+                outcome.repaint = true;
+                return;
+            }
+            let verified = self
+                .endpoint_snapshot(&endpoint_id)
+                .is_some_and(|snapshot| {
+                    snapshot
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.tab_id == tab_id && tab.workspace_id == workspace_id)
+                        && snapshot.panes.iter().any(|pane| {
+                            pane.pane_id == pane_id
+                                && pane.tab_id == tab_id
+                                && pane.workspace_id == workspace_id
+                        })
+                });
+            if verified {
+                self.push_method_for_endpoint(
+                    &endpoint_id,
+                    crate::api::schema::Method::TabClose(crate::api::schema::TabTarget { tab_id }),
+                    outcome,
+                );
+            }
+            return;
+        }
+
+        // Single-tab workspace: close the workspace (with session title shown in confirmation).
+        if self.config.confirm_close {
+            if self.open_close_confirmation_on_endpoint(
+                endpoint_id.clone(),
+                workspace_id.clone(),
+                None,
+                None,
+            ) {
+                if let Some(ClientShellOverlay::ConfirmClose(confirm)) = self.overlay.as_mut() {
+                    if !confirm.close_group {
+                        confirm.title = "Close session?".to_owned();
+                        let machine_suffix = (endpoint_id != self.active_endpoint_id)
+                            .then(|| {
+                                self.endpoints
+                                    .iter()
+                                    .find(|ep| ep.endpoint_id == endpoint_id)
+                                    .map(super::endpoint_sidebar::machine_name)
+                            })
+                            .flatten()
+                            .map(|name| format!(" ({name})"))
+                            .unwrap_or_default();
+                        let panes = if tab_pane_count == 1 {
+                            "1 pane".to_owned()
+                        } else {
+                            format!("{tab_pane_count} panes")
+                        };
+                        confirm.detail =
+                            format!("{session_title}{machine_suffix} · {panes} · stops processes");
+                    }
+                }
+                outcome.repaint = true;
+            }
+            return;
+        }
+        self.request_workspace_close_on_endpoint(endpoint_id, workspace_id, None, outcome);
+    }
+
     pub(super) fn request_workspace_close(
         &mut self,
         workspace_id: String,
@@ -1179,16 +1329,22 @@ impl ClientShellState {
         outcome.repaint = true;
         let endpoint_id = confirm.endpoint_id;
         let method = if let Some(target) = confirm.tab_target {
-            if target.workspace.endpoint_id != self.active_endpoint_id
+            let target_snapshot = self.endpoint_snapshot(&endpoint_id);
+            let wrong_endpoint = if target.allow_inactive_endpoint {
+                target.workspace.endpoint_id != endpoint_id
+            } else {
+                target.workspace.endpoint_id != self.active_endpoint_id
+            };
+            if wrong_endpoint
                 || !self.navigation_target_valid(&target.workspace)
-                || !self.snapshot.as_deref().is_some_and(|snapshot| {
+                || !target_snapshot.is_some_and(|snapshot| {
                     snapshot.tabs.iter().any(|tab| {
                         tab.tab_id == target.tab_id
                             && tab.workspace_id == target.workspace.workspace_id
                     })
                 })
                 || target.pane_id.as_ref().is_some_and(|pane_id| {
-                    !self.snapshot.as_deref().is_some_and(|snapshot| {
+                    !target_snapshot.is_some_and(|snapshot| {
                         snapshot.panes.iter().any(|pane| {
                             pane.pane_id == *pane_id
                                 && pane.tab_id == target.tab_id
@@ -1297,6 +1453,7 @@ impl ClientShellState {
                 tab_id,
                 workspace,
                 pane_id: None,
+                allow_inactive_endpoint: false,
             })
         } else {
             None

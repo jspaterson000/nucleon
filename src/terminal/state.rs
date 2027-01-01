@@ -134,6 +134,8 @@ pub struct TerminalState {
     fallback_visible_blocker: bool,
     /// Last detector observation: only background work is left to finish.
     pub background_work: bool,
+    /// Last process observation: a recognized test runner is active in this pane.
+    pub running_test: bool,
     fallback_observed_at: Option<Instant>,
     pub hook_authority: Option<HookAuthority>,
     pub agent_metadata: HashMap<String, AgentMetadata>,
@@ -175,6 +177,7 @@ impl TerminalState {
             fallback_state: AgentState::Unknown,
             fallback_visible_blocker: false,
             background_work: false,
+            running_test: false,
             fallback_observed_at: None,
             hook_authority: None,
             agent_metadata: HashMap::new(),
@@ -4499,21 +4502,27 @@ mod tests {
             observed + Duration::from_millis(2),
         );
 
-        assert!(terminal
-            .release_agent_with_mutation("custom:pi", "pi", Some(200))
-            .is_none());
-        assert!(terminal
-            .clear_hook_authority_with_mutation(Some("custom:pi"), Some(201))
-            .is_none());
-        assert!(terminal
-            .set_hook_authority(
-                "custom:pi".into(),
-                "pi".into(),
-                AgentState::Working,
-                None,
-                Some(1),
-            )
-            .is_none());
+        assert!(
+            terminal
+                .release_agent_with_mutation("custom:pi", "pi", Some(200))
+                .is_none()
+        );
+        assert!(
+            terminal
+                .clear_hook_authority_with_mutation(Some("custom:pi"), Some(201))
+                .is_none()
+        );
+        assert!(
+            terminal
+                .set_hook_authority(
+                    "custom:pi".into(),
+                    "pi".into(),
+                    AgentState::Working,
+                    None,
+                    Some(1),
+                )
+                .is_none()
+        );
         terminal.set_detected_state_with_screen_signals_at(
             Some(Agent::Pi),
             AgentState::Idle,
@@ -4523,15 +4532,17 @@ mod tests {
             false,
             observed + Duration::from_millis(3),
         );
-        assert!(terminal
-            .set_hook_authority(
-                "custom:pi".into(),
-                "pi".into(),
-                AgentState::Working,
-                None,
-                Some(1),
-            )
-            .is_some());
+        assert!(
+            terminal
+                .set_hook_authority(
+                    "custom:pi".into(),
+                    "pi".into(),
+                    AgentState::Working,
+                    None,
+                    Some(1),
+                )
+                .is_some()
+        );
     }
 
     #[test]
@@ -4746,12 +4757,14 @@ mod tests {
 
         assert!(mutation.session_ref_changed);
         assert!(mutation.effective_state_change.is_none());
-        assert!(terminal
-            .hook_authority
-            .as_ref()
-            .unwrap()
-            .session_ref
-            .is_none());
+        assert!(
+            terminal
+                .hook_authority
+                .as_ref()
+                .unwrap()
+                .session_ref
+                .is_none()
+        );
     }
 
     #[test]
@@ -5081,9 +5094,11 @@ mod tests {
                 .map(|session| session.session_ref.value.as_str()),
             Some("opencode-startup-selection")
         );
-        assert!(!terminal
-            .suppressed_full_lifecycle_hook_reports
-            .contains_key("herdr:opencode"));
+        assert!(
+            !terminal
+                .suppressed_full_lifecycle_hook_reports
+                .contains_key("herdr:opencode")
+        );
 
         terminal.suppressed_full_lifecycle_hook_reports.insert(
             "herdr:opencode".into(),
@@ -5107,9 +5122,11 @@ mod tests {
             .expect("local TUI selection should reconcile generation suppression");
 
         assert!(selected.session_ref_changed);
-        assert!(!terminal
-            .suppressed_full_lifecycle_hook_reports
-            .contains_key("herdr:opencode"));
+        assert!(
+            !terminal
+                .suppressed_full_lifecycle_hook_reports
+                .contains_key("herdr:opencode")
+        );
         assert_eq!(
             terminal
                 .persisted_agent_session
@@ -5117,9 +5134,11 @@ mod tests {
                 .map(|session| session.session_ref.value.as_str()),
             Some("opencode-reselected")
         );
-        assert!(!terminal
-            .hook_report_sequences
-            .contains_key("herdr:opencode"));
+        assert!(
+            !terminal
+                .hook_report_sequences
+                .contains_key("herdr:opencode")
+        );
     }
 
     #[test]
@@ -5210,9 +5229,11 @@ mod tests {
             Some(21),
         );
         assert!(attached.is_none());
-        assert!(!terminal
-            .suppressed_full_lifecycle_hook_reports
-            .contains_key("herdr:opencode"));
+        assert!(
+            !terminal
+                .suppressed_full_lifecycle_hook_reports
+                .contains_key("herdr:opencode")
+        );
 
         let selected = terminal
             .set_agent_session_ref_for_session_start(
@@ -5226,9 +5247,11 @@ mod tests {
 
         assert!(selected.session_ref_changed);
         assert!(terminal.hook_authority.is_none());
-        assert!(!terminal
-            .suppressed_full_lifecycle_hook_reports
-            .contains_key("herdr:opencode"));
+        assert!(
+            !terminal
+                .suppressed_full_lifecycle_hook_reports
+                .contains_key("herdr:opencode")
+        );
         assert_eq!(
             terminal.hook_report_sequences.get("herdr:opencode"),
             Some(&20)
@@ -5307,9 +5330,11 @@ mod tests {
                 .map(|session| &session.session_ref),
             Some(&final_session)
         );
-        assert!(!terminal
-            .suppressed_full_lifecycle_hook_reports
-            .contains_key("herdr:opencode"));
+        assert!(
+            !terminal
+                .suppressed_full_lifecycle_hook_reports
+                .contains_key("herdr:opencode")
+        );
     }
 
     #[test]
@@ -6233,8 +6258,10 @@ mod tests {
         );
 
         assert!(terminal.agent_process_exited_within(now, Duration::from_secs(2)));
-        assert!(!terminal
-            .agent_process_exited_within(now + Duration::from_secs(3), Duration::from_secs(2)));
+        assert!(
+            !terminal
+                .agent_process_exited_within(now + Duration::from_secs(3), Duration::from_secs(2))
+        );
 
         terminal.set_detected_state_with_screen_signals_at(
             Some(Agent::OpenCode),
@@ -6246,8 +6273,10 @@ mod tests {
             now + Duration::from_secs(4),
         );
 
-        assert!(!terminal
-            .agent_process_exited_within(now + Duration::from_secs(4), Duration::from_secs(2)));
+        assert!(
+            !terminal
+                .agent_process_exited_within(now + Duration::from_secs(4), Duration::from_secs(2))
+        );
     }
 
     #[test]

@@ -10,17 +10,17 @@ use std::sync::OnceLock;
 pub(super) const REMOTE_BRIDGE_CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
 
 use super::{
-    read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess,
-    LimitedRead, Signal,
+    ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, LimitedRead, Signal,
+    read_limited_reader,
 };
 
 pub(crate) use super::unix_common::{
-    configure_status_command, create_remote_private_dir, create_remote_ssh_config_dir,
-    create_remote_ssh_config_file, hostname, local_datetime, remote_bridge_endpoint_path,
-    remote_private_temp_base, remote_reattach_argument, remote_reattach_program,
-    remote_ssh_config_paths, set_default_plugin_pane_pwd, shutdown_client_stream,
-    status_commands_supported, wait_client_stream_readable, write_client_stream,
-    ClientStreamReader, StatusCommandGuard,
+    ClientStreamReader, StatusCommandGuard, configure_status_command, create_remote_private_dir,
+    create_remote_ssh_config_dir, create_remote_ssh_config_file, hostname, local_datetime,
+    remote_bridge_endpoint_path, remote_private_temp_base, remote_reattach_argument,
+    remote_reattach_program, remote_ssh_config_paths, set_default_plugin_pane_pwd,
+    shutdown_client_stream, status_commands_supported, wait_client_stream_readable,
+    write_client_stream,
 };
 
 mod bootstrap;
@@ -73,7 +73,7 @@ pub(crate) fn create_config_temporary(
         fn acl_init(count: libc::c_int) -> *mut libc::c_void;
         fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
         fn acl_get_flagset_np(acl: *mut libc::c_void, flags: *mut *mut libc::c_void)
-            -> libc::c_int;
+        -> libc::c_int;
         fn acl_add_flag_np(flags: *mut libc::c_void, flag: libc::c_uint) -> libc::c_int;
         fn filesec_init() -> *mut libc::c_void;
         fn filesec_free(security: *mut libc::c_void);
@@ -1212,15 +1212,58 @@ pub fn session_processes(child_pid: u32) -> Vec<u32> {
         return Vec::new();
     }
 
-    let target_session = unsafe { libc::getsid(child_pid as libc::c_int) };
-    if target_session <= 0 {
-        return Vec::new();
+    let raw_session = unsafe { libc::getsid(child_pid as libc::c_int) };
+    let target_session = if raw_session > 0 {
+        raw_session
+    } else {
+        // The pane's shell is spawned as its PTY session leader; if it just exited,
+        // remaining children in its session still carry `sid == child_pid`.
+        child_pid as libc::pid_t
+    };
+
+    let pids = all_pids();
+    let mut session_pids = Vec::new();
+    let mut ppid_pairs = Vec::with_capacity(pids.len());
+    for pid in pids {
+        if unsafe { libc::getsid(pid as libc::pid_t) } == target_session {
+            session_pids.push(pid);
+        }
+        if let Some(info) = process_bsdinfo(pid) {
+            if info.pbi_status != libc::SZOMB {
+                ppid_pairs.push((pid, info.pbi_ppid));
+            }
+        }
     }
 
-    all_pids()
+    super::collect_session_and_descendant_pids_excluding(
+        child_pid,
+        &session_pids,
+        &ppid_pairs,
+        std::process::id(),
+        |pid| process_argv(pid).is_some_and(|argv| super::argv_is_protected_nucleon_daemon(&argv)),
+    )
+}
+
+/// Returns true when any live descendant process of `child_pid` is running a
+/// recognized test runner (e.g. `cargo test`, `pytest`, `vitest`, `pnpm test`,
+/// `node --test`, `compute run -- ... test`).
+pub fn pane_running_test(child_pid: u32) -> bool {
+    const MAX_INSPECTED_PIDS: usize = 64;
+    if child_pid == 0 {
+        return false;
+    }
+    for pid in session_processes(child_pid)
         .into_iter()
-        .filter(|pid| unsafe { libc::getsid(*pid as libc::pid_t) } == target_session)
-        .collect()
+        .filter(|&pid| pid != child_pid)
+        .take(MAX_INSPECTED_PIDS)
+    {
+        if let Some(argv) = process_argv(pid) {
+            if super::argv_is_test_runner(&argv) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn all_pids() -> Vec<u32> {
