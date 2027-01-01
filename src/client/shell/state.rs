@@ -562,6 +562,7 @@ pub(super) enum ClientContextMenuAction {
     AgentSpawnWorker,
     AgentSetOrchestrator,
     AgentClearOrchestrator,
+    AgentStopGoal,
     AgentMoveNow,
     AgentMoveNext,
     AgentMoveLater,
@@ -625,6 +626,7 @@ pub(super) enum ClientContextMenuTarget {
     Agent {
         endpoint_id: ClientEndpointId,
         pane_id: String,
+        tab_id: String,
         workspace_id: String,
         triage_key: String,
         fallback_key: String,
@@ -635,7 +637,11 @@ pub(super) enum ClientContextMenuTarget {
         state_change_seq: u64,
         /// (worktree, branch) whose PR has landed: offered for removal.
         retire: Option<(String, String)>,
-        is_orchestrator: bool,
+        is_boss: bool,
+        another_tab_boss: bool,
+        can_be_boss: bool,
+        has_active_goal: bool,
+        recent_approvals: Vec<String>,
     },
 }
 
@@ -955,6 +961,7 @@ pub(super) struct ClientCopyModeState {
 pub(crate) struct ClientShellState {
     pub(super) usage: super::usage::Usage,
     pub(super) triage: super::triage::TriageState,
+    pub(super) boss_ledger: super::boss_ledger::BossLedgerCache,
     pub(super) machine_diagnostics: super::machine_diagnostics::MachineDiagnostics,
     pub(super) config: ClientShellConfig,
     pub(super) snapshot: Option<Box<ClientShellSnapshot>>,
@@ -1151,6 +1158,7 @@ impl ClientShellState {
         Self {
             usage: super::usage::Usage::from_env(),
             triage: super::triage::TriageState::load(),
+            boss_ledger: super::boss_ledger::BossLedgerCache::new(),
             machine_diagnostics: Default::default(),
             config,
             snapshot: None,
@@ -1433,6 +1441,7 @@ impl ClientShellState {
         snapshot
             .commands
             .retain(|command| command.action != crate::protocol::ClientShellCommandAction::Unknown);
+        self.boss_ledger.sync_with_snapshot(&snapshot);
         let graphics_scope = match &self.active_endpoint_id {
             // Local direct uploads use image IDs authored by the server from its boot ID.
             ClientEndpointId::Local => snapshot.boot_id.clone(),

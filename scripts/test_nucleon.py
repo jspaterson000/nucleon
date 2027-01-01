@@ -336,10 +336,10 @@ class McpAndPaneContextTests(unittest.TestCase):
                 self.assertIn("outside your tab/worker scope", res_other["error"])
 
                 res_blk = self.mcp.tool_respond_to_blocker(
-                    {"pane_id": "w1:p2", "keys": ["Enter"], "reason": "approve"}
+                    {"pane_id": "w1:p2", "prompt_hash": "deadbeef", "choice": "approve_once", "reason": "approve"}
                 )
                 self.assertFalse(res_blk["ok"])
-                self.assertIn("disabled by default", res_blk["error"])
+                self.assertIn("DeepSeek", res_blk["error"])
 
     def test_mcp_spawn_uses_valid_lowercase_name_and_closes_pane_on_failure(self):
         # Verify name generator obeys ^[a-z][a-z0-9_-]{0,31}$ even with uppercase pane IDs
@@ -505,20 +505,257 @@ class McpAndPaneContextTests(unittest.TestCase):
             self.assertEqual(agy_mcp["mcpServers"]["nucleon"]["command"], mcp_bin)
             agy_hooks = json.loads((home / ".gemini/config/hooks.json").read_text())
             self.assertIn("nucleon-pane-context", agy_hooks)
+            self.assertIn("Stop", agy_hooks["nucleon-pane-context"])
 
             codex_toml = (home / ".codex/config.toml").read_text()
             self.assertEqual(codex_toml.count("[mcp_servers.nucleon]"), 1)
             codex_hooks = json.loads((home / ".codex/hooks.json").read_text())
             self.assertEqual(len(codex_hooks["hooks"]["UserPromptSubmit"]), 1)
+            self.assertEqual(len(codex_hooks["hooks"]["Stop"]), 1)
 
             claude_json = json.loads((home / ".claude.json").read_text())
             self.assertEqual(claude_json["mcpServers"]["nucleon"]["command"], mcp_bin)
             claude_settings = json.loads((home / ".claude/settings.json").read_text())
             self.assertEqual(len(claude_settings["hooks"]["UserPromptSubmit"]), 1)
+            self.assertEqual(len(claude_settings["hooks"]["Stop"]), 1)
 
             oc_cfg = json.loads((home / ".config/opencode/opencode.jsonc").read_text())
             self.assertEqual(oc_cfg["mcp"]["nucleon"]["command"], [mcp_bin])
             self.assertTrue((home / ".config/opencode/plugins/nucleon-pane-context.js").is_file())
+
+
+class BossModeTests(unittest.TestCase):
+    def setUp(self):
+        self.mcp = load("nucleon-mcp")
+        self.ctx = load("nucleon-pane-context")
+        self.stop = load("nucleon-stop-hook")
+
+    def _catalog(self):
+        panes = {
+            "w1:p1": {"pane_id": "w1:p1", "tab_id": "t1", "cwd": "/tmp"},
+            "w1:p2": {"pane_id": "w1:p2", "tab_id": "t1", "cwd": "/tmp"},
+            "w1:p3": {"pane_id": "w1:p3", "tab_id": "t1", "cwd": "/tmp"},
+            "w2:p1": {"pane_id": "w2:p1", "tab_id": "t2", "cwd": "/tmp"},
+        }
+        agents = {
+            "w1:p1": {"pane_id": "w1:p1", "tab_id": "t1", "agent": "claude", "agent_status": "idle", "cwd": "/tmp", "tokens": {}},
+            "w1:p2": {"pane_id": "w1:p2", "tab_id": "t1", "agent": "codex", "agent_status": "blocked", "cwd": "/tmp", "tokens": {}},
+            "w1:p3": {"pane_id": "w1:p3", "tab_id": "t1", "agent": "deepseek", "agent_status": "idle", "cwd": "/tmp", "tokens": {}},
+            "w2:p1": {"pane_id": "w2:p1", "tab_id": "t2", "agent": "agy", "agent_status": "blocked", "cwd": "/tmp", "tokens": {}},
+        }
+        return panes, agents
+
+    def test_boss_claim_enforces_single_boss_and_refuses_deepseek_and_second_boss(self):
+        panes, agents = self._catalog()
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. DeepSeek cannot claim boss
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p3", "NUCLEON_ORCH_DIR": tmp}, clear=False), \
+                 mock.patch.object(self.mcp, "get_pane_catalog", return_value=(panes, agents)), \
+                 mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}):
+                ds = self.mcp.tool_orch_claim_boss({})
+                self.assertFalse(ds["ok"])
+                self.assertIn("DeepSeek", ds["error"])
+
+            # 2. w1:p1 claims boss cleanly
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1", "NUCLEON_ORCH_DIR": tmp}, clear=False), \
+                 mock.patch.object(self.mcp, "get_pane_catalog", return_value=(panes, agents)), \
+                 mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}):
+                first = self.mcp.tool_orch_claim_boss({})
+                self.assertTrue(first["ok"])
+
+            # 3. Second live pane in same tab (w1:p2) MUST be refused while w1:p1 is alive
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "NUCLEON_ORCH_DIR": tmp}, clear=False), \
+                 mock.patch.object(self.mcp, "get_pane_catalog", return_value=(panes, agents)), \
+                 mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}):
+                second = self.mcp.tool_orch_claim_boss({})
+                self.assertFalse(second["ok"])
+                self.assertIn("already the boss", second["error"])
+
+    def test_blocker_refuses_non_boss_forged_token_other_tab_changed_prompt_and_disallowed_choice(self):
+        panes, agents = self._catalog()
+        # Forge orch_role=boss token on w1:p1 WITHOUT ledger entry!
+        agents["w1:p1"]["tokens"] = {"orch_role": "boss"}
+        harmless_prompt = "Allow command: cargo test?\n❯ 1. Yes\n  2. Yes, and don't ask again\n  3. No"
+        with tempfile.TemporaryDirectory() as tmp:
+            # Non-boss & forged token MUST be refused
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1", "NUCLEON_ORCH_DIR": tmp}, clear=False), \
+                 mock.patch.object(self.mcp, "get_pane_catalog", return_value=(panes, agents)), \
+                 mock.patch.object(self.mcp, "read_pane_text", return_value=(True, harmless_prompt, {})):
+                rb = self.mcp.tool_read_blocker({"pane_id": "w1:p2"})
+                self.assertFalse(rb["ok"])
+                self.assertIn("not the recorded live boss", rb["error"])
+                resp = self.mcp.tool_respond_to_blocker(
+                    {"pane_id": "w1:p2", "prompt_hash": self.mcp.hash_prompt_text(harmless_prompt), "choice": "approve_once", "reason": "ok"}
+                )
+                self.assertFalse(resp["ok"])
+                self.assertIn("not the recorded live boss", resp["error"])
+
+            # Now legitimately claim boss in private ledger for w1:p1
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1", "NUCLEON_ORCH_DIR": tmp}, clear=False), \
+                 mock.patch.object(self.mcp, "get_pane_catalog", return_value=(panes, agents)), \
+                 mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}):
+                self.assertTrue(self.mcp.tool_orch_claim_boss({})["ok"])
+
+                # Other-tab non-worker pane w2:p1 MUST be refused
+                other_rb = self.mcp.tool_read_blocker({"pane_id": "w2:p1"})
+                self.assertFalse(other_rb["ok"])
+                self.assertIn("outside boss scope", other_rb["error"])
+
+                # Disallowed choices ("always_allow", "trust_all") MUST be refused
+                for bad_choice in ("always_allow", "trust_all", "mode_change"):
+                    bad = self.mcp.tool_respond_to_blocker(
+                        {"pane_id": "w1:p2", "prompt_hash": "abcd", "choice": bad_choice, "reason": "test"}
+                    )
+                    self.assertFalse(bad["ok"])
+                    self.assertIn("invalid choice", bad["error"])
+
+                # Step 1: read_blocker succeeds on sibling w1:p2
+                with mock.patch.object(self.mcp, "read_pane_text", return_value=(True, harmless_prompt, {})):
+                    rb_ok = self.mcp.tool_read_blocker({"pane_id": "w1:p2"})
+                    self.assertTrue(rb_ok["ok"])
+                    h = rb_ok["prompt_hash"]
+
+                # Changed prompt between read_blocker and respond_to_blocker MUST be refused
+                changed_prompt = "Allow command: echo different?\n❯ 1. Yes\n  2. No"
+                with mock.patch.object(self.mcp, "read_pane_text", return_value=(True, changed_prompt, {})):
+                    stale = self.mcp.tool_respond_to_blocker(
+                        {"pane_id": "w1:p2", "prompt_hash": h, "choice": "approve_once", "reason": "run tests"}
+                    )
+                    self.assertFalse(stale["ok"])
+                    self.assertIn("prompt changed", stale["error"])
+
+                # Unchanged prompt succeeds, sends Enter (never option 2), and logs to 0600 approvals.jsonl
+                sent_calls = []
+                def capture_run(args, timeout=30.0):
+                    sent_calls.append(args)
+                    return {"ok": True}
+
+                with mock.patch.object(self.mcp, "read_pane_text", return_value=(True, harmless_prompt, {})), \
+                     mock.patch.object(self.mcp, "run_nucleon", side_effect=capture_run):
+                    ok_res = self.mcp.tool_respond_to_blocker(
+                        {"pane_id": "w1:p2", "prompt_hash": h, "choice": "approve_once", "reason": "safe cargo test"}
+                    )
+                    self.assertTrue(ok_res["ok"])
+                self.assertIn(["agent", "send-keys", "w1:p2", "Enter"], sent_calls)
+                log_path = Path(tmp) / "approvals.jsonl"
+                self.assertTrue(log_path.is_file())
+                self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
+                logged = json.loads(log_path.read_text().strip().splitlines()[-1])
+                self.assertEqual((logged["boss"], logged["pane"], logged["choice"]), ("w1:p1", "w1:p2", "approve_once"))
+
+                # Config off-switch disables respond_to_blocker
+                cfg = Path(tmp) / "config.toml"
+                cfg.write_text("[session]\nboss_approve_prompts = false\n")
+                with mock.patch.dict(os.environ, {"NUCLEON_CONFIG_PATH": str(cfg)}, clear=False), \
+                     mock.patch.object(self.mcp, "read_pane_text", return_value=(True, harmless_prompt, {})):
+                    off_res = self.mcp.tool_respond_to_blocker(
+                        {"pane_id": "w1:p2", "prompt_hash": h, "choice": "approve_once", "reason": "safe"}
+                    )
+                    self.assertFalse(off_res["ok"])
+                    self.assertIn("disabled in config", off_res["error"])
+
+    def test_reserved_prompts_are_refused_and_marked_needs_user(self):
+        panes, agents = self._catalog()
+        reserved_samples = [
+            ("spending_money", "Proceed with checkout charge $49.00?"),
+            ("production_release_publish", "Allow command: git push origin main?"),
+            ("send_message_as_user", "Allow tool: send email to client?"),
+            ("signin_credentials", "Please enter your password / OAuth token to sign in"),
+            ("folder_or_hook_trust", "Do you trust the contents of this directory?"),
+            ("irreversible_delete_overwrite", "Allow command: rm -rf ./build-cache"),
+            ("disable_safety_control", "Run claude --dangerously-skip-permissions?"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1", "NUCLEON_ORCH_DIR": tmp}, clear=False), \
+                 mock.patch.object(self.mcp, "get_pane_catalog", return_value=(panes, agents)), \
+                 mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}):
+                self.assertTrue(self.mcp.tool_orch_claim_boss({})["ok"])
+                for expected_cat, sample in reserved_samples:
+                    with mock.patch.object(self.mcp, "read_pane_text", return_value=(True, sample, {})):
+                        rb = self.mcp.tool_read_blocker({"pane_id": "w1:p2"})
+                        self.assertTrue(rb["reserved_for_user"], f"{expected_cat} should flag reserved")
+                        res = self.mcp.tool_respond_to_blocker(
+                            {"pane_id": "w1:p2", "prompt_hash": rb["prompt_hash"], "choice": "approve_once", "reason": "try"}
+                        )
+                        self.assertFalse(res["ok"], f"{expected_cat} must be refused")
+                        self.assertTrue(res.get("needs_user"))
+                        self.assertIn(expected_cat, res.get("reserved_matches", []))
+                        lg = self.mcp.load_ledger()
+                        self.assertEqual(lg["goals"]["w1:p2"]["state"], "needs_user")
+
+    def test_stop_hook_no_goal_is_noop_and_no_progress_cap_and_user_cancel_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "NUCLEON_ORCH_DIR": tmp}, clear=False), \
+                 mock.patch.object(self.stop, "run_nucleon_fire_and_forget"):
+                # 1. No goal -> exact noop for Claude, Codex, and agy
+                for harness in ("claude", "codex", "agy"):
+                    dec = self.stop.evaluate_stop(harness, "w1:p2", {"last_assistant_message": "hi"})
+                    self.assertEqual(self.stop.format_hook_output(harness, dec), {})
+
+                # 2. Open goal continues when making progress, then stops after 3 no-progress turns
+                self.mcp._set_goal_in_ledger("w1:p2", "Finish 3 steps", "w1:p1", max_continuations=10, max_no_progress=3)
+                d1 = self.stop.evaluate_stop("claude", "w1:p2", {"last_assistant_message": "step 1 done"})
+                self.assertEqual(self.stop.format_hook_output("claude", d1)["decision"], "block")
+                d2 = self.stop.evaluate_stop("agy", "w1:p2", {"last_assistant_message": "step 2 done"})
+                self.assertEqual(self.stop.format_hook_output("agy", d2)["decision"], "continue")
+
+                # 3 repeated identical outputs -> 1st, 2nd continue, 3rd hits cap and pauses
+                s1 = self.stop.evaluate_stop("codex", "w1:p2", {"last_assistant_message": "step 2 done"})
+                self.assertEqual(s1["action"], "continue")
+                s2 = self.stop.evaluate_stop("codex", "w1:p2", {"last_assistant_message": "step 2 done"})
+                self.assertEqual(s2["action"], "continue")
+                s3 = self.stop.evaluate_stop("codex", "w1:p2", {"last_assistant_message": "step 2 done"})
+                self.assertEqual(s3["action"], "allow")
+                self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p2"]["state"], "paused")
+
+                # 3. agy USER_CANCELED pauses immediately and allows stop
+                self.mcp._set_goal_in_ledger("w1:p2", "Another task", "w1:p1")
+                uc = self.stop.evaluate_stop("agy", "w1:p2", {"terminationReason": "USER_CANCELED"})
+                self.assertEqual(uc["action"], "allow")
+                self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p2"]["state"], "paused")
+
+    def test_wait_workers_reprompts_open_opencode_goal_and_never_nudges_paused_or_needs_user(self):
+        panes = {"w1:p1": {"pane_id": "w1:p1", "tab_id": "t1"}, "w1:p2": {"pane_id": "w1:p2", "tab_id": "t1"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            # Paused goal returns immediately without nudging
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1", "NUCLEON_ORCH_DIR": tmp}, clear=False):
+                self.mcp._set_goal_in_ledger("w1:p2", "3-step job", "w1:p1")
+                lg = self.mcp.load_ledger()
+                lg["goals"]["w1:p2"]["state"] = "paused"
+                self.mcp._save_ledger_unlocked(lg)
+                prompts = []
+                with mock.patch.object(self.mcp, "get_pane_catalog", return_value=(panes, {
+                    "w1:p1": {"pane_id": "w1:p1", "tab_id": "t1", "agent": "claude", "agent_status": "idle"},
+                    "w1:p2": {"pane_id": "w1:p2", "tab_id": "t1", "agent": "opencode", "agent_status": "idle"},
+                })), mock.patch.object(self.mcp, "read_pane_text", return_value=(True, "paused output", {})), \
+                     mock.patch.object(self.mcp, "run_nucleon", side_effect=lambda a, timeout=30.0: (prompts.append(a), {"ok": True})[1]), \
+                     mock.patch.object(self.mcp.time, "sleep"):
+                    res = self.mcp.tool_orch_wait_workers({"pane_ids": ["w1:p2"], "timeout_ms": 5000})
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["goal_states"]["w1:p2"], "paused")
+                self.assertEqual(prompts, [])
+
+                # Open goal on opencode worker (no native Stop hook) gets re-prompted until done!
+                self.mcp._set_goal_in_ledger("w1:p2", "3-step job", "w1:p1")
+                poll_idx = {"n": 0}
+                def seq_catalog():
+                    poll_idx["n"] += 1
+                    # After 1 nudge (polls 1..3), simulate worker finishing its goal
+                    if poll_idx["n"] >= 5:
+                        g = self.mcp.load_ledger()
+                        g["goals"]["w1:p2"]["state"] = "done"
+                        self.mcp._save_ledger_unlocked(g)
+                    return panes, {
+                        "w1:p1": {"pane_id": "w1:p1", "tab_id": "t1", "agent": "claude", "agent_status": "idle"},
+                        "w1:p2": {"pane_id": "w1:p2", "tab_id": "t1", "agent": "opencode", "agent_status": "idle"},
+                    }
+                with mock.patch.object(self.mcp, "get_pane_catalog", side_effect=seq_catalog), \
+                     mock.patch.object(self.mcp, "read_pane_text", return_value=(True, "step 1 output", {})), \
+                     mock.patch.object(self.mcp, "run_nucleon", side_effect=lambda a, timeout=30.0: (prompts.append(a), {"ok": True})[1]), \
+                     mock.patch.object(self.mcp.time, "sleep"):
+                    res2 = self.mcp.tool_orch_wait_workers({"pane_ids": ["w1:p2"], "timeout_ms": 5000, "allow_already_idle": True})
+                self.assertTrue(res2["ok"])
+                self.assertTrue(any(c[:3] == ["agent", "prompt", "w1:p2"] for c in prompts))
 
 
 class ReleaseTests(unittest.TestCase):

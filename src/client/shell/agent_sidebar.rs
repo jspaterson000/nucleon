@@ -865,7 +865,7 @@ pub(super) fn agent_row(
         .get("orch_role")
         .map(|v| v.trim().to_ascii_lowercase());
     let mut compact_title = compact_title;
-    if orch_role.as_deref() == Some("orchestrator") {
+    if matches!(orch_role.as_deref(), Some("orchestrator" | "boss")) {
         let worker_count = snapshot
             .agents
             .iter()
@@ -912,6 +912,20 @@ pub(super) fn agent_row(
                 if let crate::ui::ResolvedTokenKind::Custom(ref mut text) = tok.kind {
                     if !text.starts_with('└') {
                         *text = format!("└ {text}");
+                    }
+                }
+            }
+        }
+    } else if orch_role.as_deref() == Some("steered") && !compact_title.starts_with('⇄') {
+        compact_title = format!("⇄ {compact_title}");
+        if let Some(first_row) = rows.first_mut() {
+            if let Some(tok) = first_row
+                .iter_mut()
+                .find(|t| matches!(t.kind, crate::ui::ResolvedTokenKind::Custom(_)))
+            {
+                if let crate::ui::ResolvedTokenKind::Custom(ref mut text) = tok.kind {
+                    if !text.starts_with('⇄') {
+                        *text = format!("⇄ {text}");
                     }
                 }
             }

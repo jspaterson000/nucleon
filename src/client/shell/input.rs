@@ -410,6 +410,29 @@ impl ClientShellState {
             KeyEventKind::Press => {
                 let initial_context = self.input_context();
                 let target = self.route_key_press(&key, outcome);
+                if let Some(ClientInputTarget::Pane(pane_id)) = target.as_ref() {
+                    let is_user_stop_key = (key.code == KeyCode::Esc && key.modifiers.is_empty())
+                        || (matches!(key.code, KeyCode::Char('c' | 'C'))
+                            && key.modifiers == crossterm::event::KeyModifiers::CONTROL)
+                        || is_ctrl_bracket_key(&key);
+                    if is_user_stop_key && self.boss_ledger.has_open_goal(pane_id) {
+                        let pane_owned = pane_id.clone();
+                        let reason = if key.code == KeyCode::Esc || is_ctrl_bracket_key(&key) {
+                            "paused by user (Esc)"
+                        } else {
+                            "paused by user (Ctrl+C)"
+                        };
+                        let paused = {
+                            let snap = self.snapshot.as_deref();
+                            self.boss_ledger.pause_goal(&pane_owned, reason, snap)
+                        };
+                        if paused {
+                            let active_ep = self.active_endpoint_id.clone();
+                            self.sync_goal_state_token(&active_ep, &pane_owned, "paused", outcome);
+                            outcome.repaint = true;
+                        }
+                    }
+                }
                 if let Some(target) = target.as_ref() {
                     self.push_pane_key(target.clone(), key.clone(), outcome);
                 }

@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Nucleon Stop-hook enforcement for persistent goals & worker-to-boss wakeups.
+
+Supported harnesses with native blocking Stop hooks:
+  - Claude Code (`--claude`): emits `{"decision": "block", "reason": "..."}` to continue, `{}` to stop.
+  - Codex       (`--codex`):  emits `{"decision": "block", "reason": "..."}` to continue, `{}` to stop.
+  - Antigravity (`--agy`):    emits `{"decision": "continue", "reason": "..."}` to continue, `{}` to stop.
+
+Harnesses without a native blocking Stop hook (OpenCode, DeepSeek `dsh`) are
+continued by the boss's `orch_wait_workers` fallback loop instead.
+
+Guarantees:
+  - Sessions with NO open goal in `~/.local/state/nucleon/orch/ledger.json` exit
+    immediately with `{}` and zero subprocess calls (exact same behavior as today).
+  - User cancellation (`USER_CANCELED` on agy, or Esc/Ctrl+C pause written by the
+    Nucleon TUI) pauses the goal immediately and never nudges again.
+  - Workers in `needs_user` or `paused` state are never nudged.
+  - Stops after `max_no_progress` (default 3) continuations in a row with no
+    progress, or after `max_continuations` (default 12) total continuations.
+  - Wakes the live boss pane once when a worker finishes (`done`), needs the user
+    (`needs_user`), or pauses at a continuation cap.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+
+DEFAULT_MAX_CONTINUATIONS = 12
+DEFAULT_MAX_NO_PROGRESS = 3
+
+
+def state_root() -> pathlib.Path:
+    return pathlib.Path(
+        os.environ.get("NUCLEON_ORCH_DIR")
+        or os.environ.get("NUCLEONIC_ORCH_DIR")
+        or pathlib.Path.home() / ".local" / "state" / "nucleon" / "orch"
+    )
+
+
+def ledger_path() -> pathlib.Path:
+    return state_root() / "ledger.json"
+
+
+def lock_path() -> pathlib.Path:
+    return state_root() / "ledger.lock"
+
+
+def find_nucleon_bin() -> str | None:
+    for env_key in ("HERDR_BIN_PATH", "NUCLEON_BIN"):
+        val = os.environ.get(env_key)
+        if val and os.path.isfile(val) and os.access(val, os.X_OK):
+            return val
+    home = pathlib.Path.home()
+    for candidate in (
+        home / ".local/lib/nucleon/herdr",
+        home / ".local/lib/herdr/herdr",
+        home / ".local/lib/nucleonic/herdr",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    for name in ("nucleon", "herdr", "nucleonic"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def run_nucleon_fire_and_forget(args: list[str], timeout: float = 2.0) -> None:
+    binary = find_nucleon_bin()
+    if not binary:
+        return
+    try:
+        subprocess.run(
+            [binary, *args],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def load_ledger_unlocked() -> dict[str, Any]:
+    path = ledger_path()
+    if not path.is_file():
+        return {"version": 1, "boss_by_tab": {}, "owned_workers": {}, "goals": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("version", 1)
+            data.setdefault("boss_by_tab", {})
+            data.setdefault("owned_workers", {})
+            data.setdefault("goals", {})
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "boss_by_tab": {}, "owned_workers": {}, "goals": {}}
+
+
+def save_ledger_unlocked(ledger: dict[str, Any]) -> None:
+    root = state_root()
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    path = ledger_path()
+    tmp = path.with_suffix(f".tmp.{os.getpid()}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(ledger, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def update_ledger(mutator) -> Any:
+    root = state_root()
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    lp = lock_path()
+    fd = os.open(str(lp), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        ledger = load_ledger_unlocked()
+        result, changed = mutator(ledger)
+        if changed:
+            save_ledger_unlocked(ledger)
+        return result
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def read_stdin_json() -> dict[str, Any]:
+    if sys.stdin.isatty():
+        return {}
+    try:
+        raw = sys.stdin.read()
+        if not raw.strip():
+            return {}
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def emit_json(obj: dict[str, Any]) -> int:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def compute_progress_fingerprint(payload: dict[str, Any]) -> str:
+    """Derive a fast, deterministic fingerprint of the agent's latest progress."""
+    parts: list[str] = []
+    last_msg = payload.get("last_assistant_message") or payload.get("lastAssistantMessage")
+    if isinstance(last_msg, str) and last_msg.strip():
+        parts.append("msg:" + " ".join(last_msg.split())[-1200:])
+
+    # For harnesses that pass transcriptPath (e.g., agy/Claude/Codex), hash the tail
+    # size + last 2 KiB so tool calls & file edits count as progress even without
+    # `last_assistant_message`.
+    tpath = payload.get("transcript_path") or payload.get("transcriptPath")
+    if isinstance(tpath, str) and tpath.strip():
+        p = pathlib.Path(tpath)
+        try:
+            st = p.stat()
+            parts.append(f"tsize:{st.st_size}")
+            with p.open("rb") as fh:
+                if st.st_size > 2048:
+                    fh.seek(st.st_size - 2048)
+                tail = fh.read(2048)
+                parts.append("ttail:" + hashlib.sha256(tail).hexdigest()[:16])
+        except OSError:
+            pass
+
+    if not parts:
+        # Empty fingerprint triggers no-progress streak so silent loops still cap cleanly.
+        return ""
+    return hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def find_boss_for_pane(ledger: dict[str, Any], pane_id: str) -> str | None:
+    owned = (ledger.get("owned_workers") or {}).get(pane_id)
+    if isinstance(owned, dict) and isinstance(owned.get("parent"), str) and owned["parent"]:
+        return owned["parent"]
+    for info in (ledger.get("boss_by_tab") or {}).values():
+        if not isinstance(info, dict):
+            continue
+        boss_id = info.get("pane_id")
+        steered = info.get("steered_panes") or []
+        if isinstance(boss_id, str) and boss_id and boss_id != pane_id and pane_id in steered:
+            return boss_id
+    return None
+
+
+def evaluate_stop(harness: str, pane_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Core stop decision logic (purely driven by private ledger.json)."""
+    # Fast path: if ledger.json doesn't exist, zero work and immediate allow-stop.
+    if not ledger_path().is_file():
+        return {"action": "allow"}
+
+    term_reason = str(payload.get("terminationReason") or "").strip().upper()
+    fingerprint = compute_progress_fingerprint(payload)
+
+    def _mutate(ledger: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        goals = ledger.setdefault("goals", {})
+        entry = goals.get(pane_id)
+        if not isinstance(entry, dict):
+            return {"action": "allow"}, False
+
+        state = str(entry.get("state") or "").lower()
+        boss_pane = find_boss_for_pane(ledger, pane_id)
+        now = int(time.time())
+
+        # If goal is not open (done, needs_user, paused): allow stop, and wake boss
+        # once if this is a worker with done/needs_user not yet reported.
+        if state != "open":
+            notify_boss = None
+            if (
+                boss_pane
+                and state in ("done", "needs_user")
+                and entry.get("notified_boss_state") != state
+            ):
+                entry["notified_boss_state"] = state
+                entry["updated_at"] = now
+                notify_boss = (boss_pane, state, str(entry.get("reason") or entry.get("goal") or ""))
+                return {"action": "allow", "notify_boss": notify_boss}, True
+            return {"action": "allow"}, False
+
+        # Antigravity natively signals USER_CANCELED / fatal termination reasons.
+        if harness == "agy" and term_reason == "USER_CANCELED":
+            entry["state"] = "paused"
+            entry["reason"] = "paused by user"
+            entry["updated_at"] = now
+            return {"action": "allow", "sync_token": "paused"}, True
+
+        if harness == "agy" and term_reason in (
+            "ERROR",
+            "MAX_INVOCATIONS",
+            "MAX_FORCED_INVOCATIONS",
+            "MAX_TOKEN_BUDGET_EXCEEDED",
+            "TERMINAL_CUSTOM_HOOK",
+        ):
+            entry["state"] = "paused"
+            entry["reason"] = f"stopped ({term_reason.lower()})"
+            entry["updated_at"] = now
+            notify_boss = (
+                (boss_pane, "paused", entry["reason"])
+                if boss_pane and entry.get("notified_boss_state") != "paused"
+                else None
+            )
+            if notify_boss:
+                entry["notified_boss_state"] = "paused"
+            return {"action": "allow", "sync_token": "paused", "notify_boss": notify_boss}, True
+
+        continuations = int(entry.get("continuations") or 0)
+        max_continuations = max(1, int(entry.get("max_continuations") or DEFAULT_MAX_CONTINUATIONS))
+        no_progress = int(entry.get("no_progress_streak") or 0)
+        max_no_progress = max(1, int(entry.get("max_no_progress") or DEFAULT_MAX_NO_PROGRESS))
+        last_hash = str(entry.get("last_progress_hash") or "")
+
+        # Progress check: if fingerprint matches previous continuation (or is empty
+        # on repeated continuations), count toward no-progress streak.
+        if continuations > 0 and (not fingerprint or fingerprint == last_hash):
+            no_progress += 1
+        elif not fingerprint and last_hash == "":
+            # First stop with no observable progress signal counts as 1st stall.
+            no_progress += 1
+        else:
+            no_progress = 0
+            entry["last_progress_hash"] = fingerprint
+
+        entry["no_progress_streak"] = no_progress
+        entry["updated_at"] = now
+
+        if no_progress >= max_no_progress:
+            entry["state"] = "paused"
+            entry["reason"] = f"stopped after {max_no_progress} continuations with no progress"
+            notify_boss = (
+                (boss_pane, "paused", entry["reason"])
+                if boss_pane and entry.get("notified_boss_state") != "paused"
+                else None
+            )
+            if notify_boss:
+                entry["notified_boss_state"] = "paused"
+            return {"action": "allow", "sync_token": "paused", "notify_boss": notify_boss}, True
+
+        if continuations >= max_continuations:
+            entry["state"] = "paused"
+            entry["reason"] = f"stopped at overall continuation cap ({max_continuations})"
+            notify_boss = (
+                (boss_pane, "paused", entry["reason"])
+                if boss_pane and entry.get("notified_boss_state") != "paused"
+                else None
+            )
+            if notify_boss:
+                entry["notified_boss_state"] = "paused"
+            return {"action": "allow", "sync_token": "paused", "notify_boss": notify_boss}, True
+
+        continuations += 1
+        entry["continuations"] = continuations
+        goal_text = str(entry.get("goal") or "complete your assigned task").strip()[:280]
+        is_worker = boss_pane is not None
+        close_hint = (
+            "call `orch_report_result` (or `goal_close`)"
+            if is_worker
+            else "call `goal_close(status='done')`"
+        )
+        reason = (
+            f"Open Nucleon goal ({continuations}/{max_continuations}): {goal_text}. "
+            f"Keep working, verify your own work, and {close_hint} when completely finished, "
+            f"or `goal_close(status='needs_user', reason=...)` if only the user can unblock it."
+        )
+        return {"action": "continue", "reason": reason}, True
+
+    decision = update_ledger(_mutate)
+
+    sync_token = decision.get("sync_token")
+    if sync_token:
+        run_nucleon_fire_and_forget(
+            [
+                "pane",
+                "report-metadata",
+                pane_id,
+                "--source",
+                "nucleon-orch",
+                "--token",
+                f"orch_state={sync_token}",
+            ]
+        )
+
+    notify = decision.get("notify_boss")
+    if notify:
+        boss_id, st, detail = notify
+        short = " ".join(detail.split())[:220]
+        msg = f"[Nucleon worker {pane_id} · {st}] {short}"
+        run_nucleon_fire_and_forget(["agent", "prompt", boss_id, msg])
+
+    return decision
+
+
+def format_hook_output(harness: str, decision: dict[str, Any]) -> dict[str, Any]:
+    if decision.get("action") != "continue":
+        return {}
+    reason = str(decision.get("reason") or "Continue working until the open goal is complete.")
+    if harness == "agy":
+        # Antigravity strict protojson Stop contract
+        return {"decision": "continue", "reason": reason}
+    # Claude Code & Codex Stop contract
+    return {"decision": "block", "reason": reason}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--claude", action="store_true")
+    mode.add_argument("--codex", action="store_true")
+    mode.add_argument("--agy", action="store_true")
+    args = parser.parse_args(argv)
+    harness = "agy" if args.agy else ("codex" if args.codex else "claude")
+
+    pane_id = (
+        os.environ.get("HERDR_PANE_ID")
+        or os.environ.get("NUCLEON_PANE_ID")
+        or ""
+    ).strip()
+    if not pane_id:
+        return emit_json({})
+
+    try:
+        payload = read_stdin_json()
+        decision = evaluate_stop(harness, pane_id, payload)
+        return emit_json(format_hook_output(harness, decision))
+    except Exception:
+        # Always fail open so a broken hook never traps an agent.
+        return emit_json({})
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

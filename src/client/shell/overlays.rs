@@ -177,17 +177,32 @@ pub(crate) fn render_context_menu(
     palette: &Palette,
 ) -> Option<OverlayRender> {
     let items = menu.items();
+    let footer = menu.footer_lines();
     let screen = buffer.area;
     let max_item_width = items
         .iter()
         .map(|item| display_width(item.label))
         .max()
         .unwrap_or(0);
+    let max_footer_width = footer
+        .iter()
+        .map(|line| display_width(line))
+        .max()
+        .unwrap_or(0)
+        .max(if footer.is_empty() { 0 } else { 16 });
     let width = max_item_width
+        .max(max_footer_width.min(44))
         .saturating_add(4)
         .max(14)
         .min(screen.width.max(1));
+    let footer_rows = if footer.is_empty() {
+        0u16
+    } else {
+        // divider + header + approval rows
+        (footer.len() as u16).saturating_add(2)
+    };
     let height = (items.len() as u16)
+        .saturating_add(footer_rows)
         .saturating_add(2)
         .min(screen.height.max(1));
     let x = menu
@@ -219,6 +234,38 @@ pub(crate) fn render_context_menu(
         buffer.set_style(row, style);
         put_text(buffer, row.x, row.y, row.width, item.label, style);
         rows.push((row, index));
+    }
+    if !footer.is_empty() {
+        let mut row_y = inner.y.saturating_add(items.len() as u16);
+        if row_y < inner.bottom() {
+            let div_style = Style::default().fg(palette.overlay0).bg(palette.panel_bg);
+            let divider = "─".repeat(usize::from(inner.width));
+            put_text(buffer, inner.x, row_y, inner.width, &divider, div_style);
+            row_y = row_y.saturating_add(1);
+        }
+        if row_y < inner.bottom() {
+            let hdr_style = Style::default()
+                .fg(palette.subtext0)
+                .bg(palette.panel_bg)
+                .add_modifier(Modifier::BOLD);
+            put_text(
+                buffer,
+                inner.x,
+                row_y,
+                inner.width,
+                "Recent approvals",
+                hdr_style,
+            );
+            row_y = row_y.saturating_add(1);
+        }
+        let info_style = Style::default().fg(palette.subtext0).bg(palette.panel_bg);
+        for line in footer {
+            if row_y >= inner.bottom() {
+                break;
+            }
+            put_text(buffer, inner.x, row_y, inner.width, line, info_style);
+            row_y = row_y.saturating_add(1);
+        }
     }
     Some(OverlayRender {
         area: rect,

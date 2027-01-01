@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 mod actions;
 mod agent_sidebar;
 mod aggregate_navigation;
+mod boss_ledger;
 mod machine_diagnostics;
 mod session_launcher;
 mod workspace_navigation;

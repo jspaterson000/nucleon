@@ -307,7 +307,7 @@ impl ClientShellState {
     ) {
         let mut tokens = HashMap::new();
         if enable {
-            tokens.insert("orch_role".to_owned(), Some("orchestrator".to_owned()));
+            tokens.insert("orch_role".to_owned(), Some("boss".to_owned()));
             tokens.insert("orch_id".to_owned(), Some(pane_id.to_owned()));
             tokens.insert("orch_parent".to_owned(), None);
         } else {
@@ -317,6 +317,38 @@ impl ClientShellState {
             tokens.insert("orch_task".to_owned(), None);
             tokens.insert("orch_state".to_owned(), None);
         }
+        self.push_method_for_endpoint(
+            endpoint_id,
+            crate::api::schema::Method::PaneReportMetadata(
+                crate::api::schema::PaneReportMetadataParams {
+                    pane_id: pane_id.to_owned(),
+                    source: "nucleon-orch".to_owned(),
+                    agent: None,
+                    applies_to_source: None,
+                    title: None,
+                    display_agent: None,
+                    state_labels: HashMap::new(),
+                    tokens,
+                    clear_title: false,
+                    clear_display_agent: false,
+                    clear_state_labels: false,
+                    seq: None,
+                    ttl_ms: None,
+                },
+            ),
+            outcome,
+        );
+    }
+
+    pub(super) fn sync_goal_state_token(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        pane_id: &str,
+        state: &str,
+        outcome: &mut ClientShellInput,
+    ) {
+        let mut tokens = HashMap::new();
+        tokens.insert("orch_state".to_owned(), Some(state.to_owned()));
         self.push_method_for_endpoint(
             endpoint_id,
             crate::api::schema::Method::PaneReportMetadata(
@@ -445,13 +477,27 @@ impl ClientShellState {
         launch: PendingHarnessLaunch,
         result: Result<crate::api::schema::ResponseResult, ClientShellEndpointError>,
     ) -> (bool, Vec<ClientShellAction>) {
-        let new_pane_id = match result {
-            Ok(crate::api::schema::ResponseResult::PaneInfo { pane }) => pane.pane_id,
+        let (new_pane_id, new_tab_id) = match result {
+            Ok(crate::api::schema::ResponseResult::PaneInfo { pane }) => {
+                (pane.pane_id, pane.tab_id)
+            }
             Ok(crate::api::schema::ResponseResult::WorkspaceCreated { root_pane, .. }) => {
-                root_pane.pane_id
+                (root_pane.pane_id, root_pane.tab_id)
             }
             _ => return (true, Vec::new()),
         };
+
+        let live_tab_panes: HashSet<String> = self
+            .snapshot
+            .as_deref()
+            .map(|snap| {
+                snap.panes
+                    .iter()
+                    .filter(|p| p.tab_id == new_tab_id)
+                    .map(|p| p.pane_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let mut outcome = ClientShellInput::default();
         let mut tokens = HashMap::new();
@@ -468,6 +514,53 @@ impl ClientShellState {
                     "peer_target".to_owned(),
                     Some(launch.origin_pane_id.clone()),
                 );
+                // DeepSeek / NEAR can never be boss.
+                if !launch.choice.check_privacy_policy {
+                    let set_res = {
+                        let snap = self.snapshot.as_deref();
+                        self.boss_ledger.set_boss_from_split_steer(
+                            &new_tab_id,
+                            &new_pane_id,
+                            &launch.origin_pane_id,
+                            &live_tab_panes,
+                            snap,
+                        )
+                    };
+                    match set_res {
+                        Ok(()) => {
+                            tokens.insert("orch_role".to_owned(), Some("boss".to_owned()));
+                            tokens.insert("orch_id".to_owned(), Some(new_pane_id.clone()));
+                            let mut steered_tokens = HashMap::new();
+                            steered_tokens
+                                .insert("orch_role".to_owned(), Some("steered".to_owned()));
+                            steered_tokens
+                                .insert("orch_parent".to_owned(), Some(new_pane_id.clone()));
+                            self.push_endpoint_method(
+                                crate::api::schema::Method::PaneReportMetadata(
+                                    crate::api::schema::PaneReportMetadataParams {
+                                        pane_id: launch.origin_pane_id.clone(),
+                                        source: "nucleon-orch".to_owned(),
+                                        agent: None,
+                                        applies_to_source: None,
+                                        title: None,
+                                        display_agent: None,
+                                        state_labels: HashMap::new(),
+                                        tokens: steered_tokens,
+                                        clear_title: false,
+                                        clear_display_agent: false,
+                                        clear_state_labels: false,
+                                        seq: None,
+                                        ttl_ms: None,
+                                    },
+                                ),
+                                &mut outcome,
+                            );
+                        }
+                        Err(msg) => {
+                            self.set_endpoint_error(msg);
+                        }
+                    }
+                }
             }
             HarnessPairMode::OrchestratorWorker => {
                 tokens.insert("orch_role".to_owned(), Some("worker".to_owned()));
@@ -477,13 +570,59 @@ impl ClientShellState {
                     Some(launch.origin_pane_id.clone()),
                 );
                 tokens.insert("orch_state".to_owned(), Some("delegated".to_owned()));
-                let active_ep = self.active_endpoint_id.clone();
-                self.toggle_orchestrator_role(
-                    &active_ep,
-                    &launch.origin_pane_id,
-                    true,
-                    &mut outcome,
-                );
+                let origin_tab_id = self
+                    .snapshot
+                    .as_deref()
+                    .and_then(|snap| {
+                        snap.panes
+                            .iter()
+                            .find(|p| p.pane_id == launch.origin_pane_id)
+                            .map(|p| p.tab_id.clone())
+                    })
+                    .unwrap_or_default();
+                let origin_tab_panes: HashSet<String> = self
+                    .snapshot
+                    .as_deref()
+                    .map(|snap| {
+                        snap.panes
+                            .iter()
+                            .filter(|p| p.tab_id == origin_tab_id)
+                            .map(|p| p.pane_id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let origin_can_be_boss = !self
+                    .snapshot
+                    .as_deref()
+                    .and_then(|snap| {
+                        snap.agents
+                            .iter()
+                            .find(|a| a.pane_id == launch.origin_pane_id)
+                    })
+                    .is_some_and(super::boss_ledger::is_restricted_agent);
+                {
+                    let snap = self.snapshot.as_deref();
+                    self.boss_ledger.record_worker_from_split_picker(
+                        &origin_tab_id,
+                        &launch.origin_pane_id,
+                        &new_pane_id,
+                        origin_can_be_boss,
+                        &origin_tab_panes,
+                        snap,
+                    );
+                }
+                if origin_can_be_boss
+                    && self.boss_ledger.live_boss_for_tab(&origin_tab_id)
+                        == Some(launch.origin_pane_id.as_str())
+                {
+                    let active_ep = self.active_endpoint_id.clone();
+                    self.toggle_orchestrator_role(
+                        &active_ep,
+                        &launch.origin_pane_id,
+                        true,
+                        &mut outcome,
+                    );
+                }
             }
             HarnessPairMode::Independent => {}
         }

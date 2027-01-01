@@ -1441,6 +1441,12 @@
           "type": "integer",
           "default": "100",
           "description": "Milliseconds between automatic agent restores after a server restart. The first agent starts without this delay; 0 disables spacing. Does not delay manual launches or explicit terminal attaches. Restart the server to apply."
+        },
+        {
+          "key": "session.boss_approve_prompts",
+          "type": "boolean",
+          "default": "true",
+          "description": "Allow a tab's designated boss pane to approve scoped permission prompts in sibling or spawned worker panes via read_blocker and respond_to_blocker. Set to false to disable boss prompt approvals."
         }
       ]
     },

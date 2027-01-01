@@ -46,6 +46,12 @@ previous_agent = "alt+up"
 next_agent = "alt+down"
 focus_agent = "alt+1..9"
 
+[session]
+# Allow a tab's designated boss pane to approve scoped permission prompts in
+# sibling or spawned worker panes (two-step read_blocker + respond_to_blocker).
+# Set to false to turn boss approvals off.
+boss_approve_prompts = true
+
 [ui]
 hide_tab_bar_when_single_tab = true
 accent = "#9a9a9e"

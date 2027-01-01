@@ -86,7 +86,10 @@ impl ClientContextMenuOverlay {
                 lane,
                 is_done,
                 retire,
-                is_orchestrator,
+                is_boss,
+                another_tab_boss,
+                can_be_boss,
+                has_active_goal,
                 ..
             } => {
                 use super::triage::AgentLane;
@@ -106,11 +109,21 @@ impl ClientContextMenuOverlay {
                 }
                 items.push(item("Split & steer with harness…", Action::AgentSplitSteer));
                 items.push(item("Spawn worker…", Action::AgentSpawnWorker));
-                items.push(if *is_orchestrator {
-                    item("Clear Orchestrator role", Action::AgentClearOrchestrator)
-                } else {
-                    item("Set as Orchestrator", Action::AgentSetOrchestrator)
-                });
+                if *is_boss {
+                    items.push(item("Clear boss role", Action::AgentClearOrchestrator));
+                } else if *can_be_boss {
+                    items.push(item(
+                        if *another_tab_boss {
+                            "Move boss here"
+                        } else {
+                            "Set as boss"
+                        },
+                        Action::AgentSetOrchestrator,
+                    ));
+                }
+                if *has_active_goal {
+                    items.push(item("Stop goal", Action::AgentStopGoal));
+                }
                 if retire.is_some() {
                     items.push(item("Remove merged worktree", Action::AgentRemoveWorktree));
                 }
@@ -163,6 +176,15 @@ impl ClientContextMenuOverlay {
                 ]);
                 items
             }
+        }
+    }
+
+    pub(super) fn footer_lines(&self) -> &[String] {
+        match &self.target {
+            ClientContextMenuTarget::Agent {
+                recent_approvals, ..
+            } => recent_approvals,
+            _ => &[],
         }
     }
 }
@@ -370,12 +392,46 @@ impl ClientShellState {
         .map(|(worktree, branch)| (worktree.to_owned(), branch.to_owned()));
         let state_change_seq = agent.state_change_seq;
         let workspace_id = agent.workspace_id.clone();
-        let is_orchestrator = token("orch_role") == Some("orchestrator");
+        let tab_id = agent.tab_id.clone();
+        let can_be_boss = !super::boss_ledger::is_restricted_agent(agent);
+        let tab_panes: HashSet<String> = self
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.endpoint_id == endpoint_id)
+            .and_then(|endpoint| endpoint.snapshot.as_deref())
+            .map(|snapshot| {
+                snapshot
+                    .panes
+                    .iter()
+                    .filter(|p| p.tab_id == tab_id)
+                    .map(|p| p.pane_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(snap) = self.snapshot.as_deref() {
+            self.boss_ledger.sync_with_snapshot(snap);
+        }
+        let live_tab_boss = self
+            .boss_ledger
+            .live_boss_for_tab(&tab_id)
+            .map(str::to_owned);
+        let is_boss = live_tab_boss.as_deref() == Some(pane_id.as_str());
+        let another_tab_boss = live_tab_boss
+            .as_deref()
+            .is_some_and(|boss_id| boss_id != pane_id);
+        let has_active_goal = self.boss_ledger.has_active_goal(&pane_id);
+        let recent_approvals = if endpoint_id == ClientEndpointId::Local {
+            self.boss_ledger
+                .recent_approval_lines(&pane_id, &tab_panes, 3)
+        } else {
+            Vec::new()
+        };
         self.hovered_agent_note = None;
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
             target: ClientContextMenuTarget::Agent {
                 endpoint_id,
                 pane_id,
+                tab_id,
                 workspace_id,
                 triage_key,
                 fallback_key,
@@ -385,7 +441,11 @@ impl ClientShellState {
                 is_done,
                 state_change_seq,
                 retire,
-                is_orchestrator,
+                is_boss,
+                another_tab_boss,
+                can_be_boss,
+                has_active_goal,
+                recent_approvals,
             },
             x,
             y,
@@ -822,6 +882,7 @@ impl ClientShellState {
             ClientContextMenuTarget::Agent {
                 endpoint_id,
                 pane_id,
+                tab_id,
                 workspace_id,
                 triage_key,
                 fallback_key,
@@ -831,6 +892,7 @@ impl ClientShellState {
             } => self.activate_agent_context_action(
                 endpoint_id,
                 pane_id,
+                tab_id,
                 workspace_id,
                 triage_key,
                 fallback_key,
@@ -891,6 +953,7 @@ impl ClientShellState {
         &mut self,
         endpoint_id: ClientEndpointId,
         pane_id: String,
+        tab_id: String,
         workspace_id: String,
         triage_key: String,
         fallback_key: String,
@@ -1014,10 +1077,39 @@ impl ClientShellState {
                 }
             }
             ClientContextMenuAction::AgentSetOrchestrator => {
+                if let Some(agent) = self.find_endpoint_agent(&endpoint_id, &pane_id) {
+                    if super::boss_ledger::is_restricted_agent(agent) {
+                        self.set_endpoint_error("DeepSeek and NEAR sessions cannot be boss");
+                        return;
+                    }
+                }
+                let prev_boss = {
+                    let snap = self.snapshot.as_deref();
+                    self.boss_ledger.set_boss_by_user(&tab_id, &pane_id, snap)
+                };
+                if let Some(old_boss) = prev_boss {
+                    if old_boss != pane_id {
+                        self.toggle_orchestrator_role(&endpoint_id, &old_boss, false, outcome);
+                    }
+                }
                 self.toggle_orchestrator_role(&endpoint_id, &pane_id, true, outcome);
             }
             ClientContextMenuAction::AgentClearOrchestrator => {
+                {
+                    let snap = self.snapshot.as_deref();
+                    self.boss_ledger.clear_boss(&tab_id, &pane_id, snap);
+                }
                 self.toggle_orchestrator_role(&endpoint_id, &pane_id, false, outcome);
+            }
+            ClientContextMenuAction::AgentStopGoal => {
+                let paused = {
+                    let snap = self.snapshot.as_deref();
+                    self.boss_ledger
+                        .pause_goal(&pane_id, "stopped from sidebar menu", snap)
+                };
+                if paused {
+                    self.sync_goal_state_token(&endpoint_id, &pane_id, "paused", outcome);
+                }
             }
             ClientContextMenuAction::AgentMoveNow => {
                 let entry = self
