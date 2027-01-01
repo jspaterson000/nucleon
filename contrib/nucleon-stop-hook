@@ -88,6 +88,10 @@ PASSIVE_TOOL_NAMES = frozenset({
     "ask_question",
 })
 
+# Also read by nucleon-titles; keep both copies in step.
+WAITING_ON_WORKERS = "waiting on workers"
+WAITING_ON_BACKGROUND = "waiting on background work"
+
 BG_LAUNCH_TOOLS = frozenset({
     "agent",
     "task",
@@ -252,6 +256,29 @@ def update_ledger(mutator) -> Any:
             os.close(fd)
 
 
+def ensure_boss_watcher() -> None:
+    """Start the detached boss watcher. A second copy exits at once because of its lock."""
+    script = pathlib.Path(__file__).resolve().parent / "nucleon-titles"
+    if not script.is_file():
+        return
+    try:
+        with (state_root() / "boss-watch.lock").open("a+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # already running, or no boss state yet
+    try:
+        subprocess.Popen(
+            [sys.executable, str(script), "--watch-bosses"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            cwd=str(pathlib.Path.home()),
+        )
+    except OSError:
+        pass
+
+
 def read_stdin_json() -> dict[str, Any]:
     if sys.stdin.isatty():
         return {}
@@ -331,7 +358,14 @@ def inspect_transcript(
     # Direct payload hints (Antigravity `fullyIdle: false` or explicit background flags).
     if payload.get("fullyIdle") is False:
         has_pending_bg = True
-    if payload.get("pending_background_tasks") or payload.get("background_tasks_running"):
+    # Claude Code lists its own live background shells, agents and monitors in the
+    # Stop payload. When present it is authoritative, so the transcript is not guessed at.
+    bg_tasks = payload.get("background_tasks")
+    bg_known = isinstance(bg_tasks, list)
+    if bg_known and any(
+        isinstance(t, dict) and str(t.get("status") or "running").lower() in ("running", "pending")
+        for t in bg_tasks
+    ):
         has_pending_bg = True
 
     # Allow unit tests / payloads that inline tool_calls directly.
@@ -410,7 +444,7 @@ def inspect_transcript(
                     made_tool_progress = True
 
     # 2. Scan recent transcript tail (last ~256 KiB) for pending background tasks / subagents.
-    if not has_pending_bg:
+    if not has_pending_bg and not bg_known:
         try:
             with p.open("rb") as fh:
                 tail_start = max(0, size - 256 * 1024)
@@ -637,6 +671,9 @@ def inspect_boss_subordinates_state(
         # Cannot reach server: do not misclassify live workers as dead.
         return [], [], []
 
+    # Panes this boss spawned or messaged itself. Other siblings may be the user's own work.
+    directed = set(subs)
+
     # Include live split siblings in tabs where `boss_pane_id` is boss.
     for pid, rec in list(agents.items()) + list(panes.items()):
         if pid == boss_pane_id or pid in subs:
@@ -671,7 +708,7 @@ def inspect_boss_subordinates_state(
         if a_status == "blocked" and g_state not in ("needs_user", "paused"):
             blocked.append(sid)
             continue
-        if g_state == "open" and a_status == "working":
+        if a_status == "working" and (g_state == "open" or (not g_state and sid in directed)):
             working_open.append(sid)
     return working_open, blocked, dead_open
 
@@ -762,49 +799,39 @@ def evaluate_stop(harness: str, pane_id: str, payload: dict[str, Any]) -> dict[s
             entry["last_workspace_hash"] = new_ws_hash
         entry["updated_at"] = now
 
-        # Item 2: If a subordinate is blocked right now, immediately remind the boss
-        # to handle the blocker instead of sleeping or burning no-progress count.
+        # A blocked or dead subordinate gives the boss a specific next step. It still
+        # goes through the progress and overall caps below, so a boss that never acts
+        # pauses instead of looping forever.
+        override_reason = ""
         if blocked_subs:
-            entry["no_progress_streak"] = 0
-            cont = int(entry.get("continuations") or 0) + 1
-            entry["continuations"] = cont
-            joined = ", ".join(blocked_subs)
-            return {
-                "action": "continue",
-                "reason": (
-                    f"Scoped worker/steered pane(s) blocked on a prompt: {joined}. "
-                    f"Call `read_blocker(pane_id)` then `respond_to_blocker` (approve_once/deny/answer) "
-                    f"if safe, or `escalate_to_user` if reserved."
-                ),
-            }, True
-
-        # Item 2: If any open worker died/closed, clean it up and wake/continue boss
-        # so the boss never waits forever.
-        if dead_subs:
+            override_reason = (
+                f"Scoped worker/steered pane(s) blocked on a prompt: {', '.join(blocked_subs)}. "
+                f"Call `read_blocker(pane_id)` then `respond_to_blocker` (approve_once/deny/answer) "
+                f"if safe, or `escalate_to_user` if reserved."
+            )
+        elif dead_subs:
             for dpid in dead_subs:
                 ledger.get("owned_workers", {}).pop(dpid, None)
                 dg = goals.get(dpid)
                 if isinstance(dg, dict) and dg.get("state") == "open":
                     dg["state"] = "paused"
                     dg["reason"] = "worker pane closed or exited"
+                    dg["notified_boss_state"] = "paused"
                     dg["updated_at"] = now
-            entry["no_progress_streak"] = 0
-            cont = int(entry.get("continuations") or 0) + 1
-            entry["continuations"] = cont
-            joined = ", ".join(dead_subs)
-            return {
-                "action": "continue",
-                "reason": (
-                    f"Worker pane(s) exited or closed while their goal was open: {joined}. "
-                    f"Check remaining work and decide whether to respawn, finish yourself, or close the goal."
-                ),
-            }, True
+            override_reason = (
+                f"Worker pane(s) exited or closed while their goal was open: {', '.join(dead_subs)}. "
+                f"Check remaining work and decide whether to respawn, finish yourself, or close the goal."
+            )
 
         # Item 2: If boss has live workers/steered panes actively working on open goals,
         # OR if this session is waiting on its own background task/subagent, let it stop
         # quietly and keep its goal open without burning continuation counters!
-        if working_subs or has_pending_bg:
+        # `reason` tells the nucleon-titles safety net what the quiet stop waits for.
+        if not override_reason and (working_subs or has_pending_bg):
+            entry["reason"] = WAITING_ON_WORKERS if working_subs else WAITING_ON_BACKGROUND
             return {"action": "allow", "waiting_quietly": True}, True
+        if str(entry.get("reason") or "") in (WAITING_ON_WORKERS, WAITING_ON_BACKGROUND):
+            entry["reason"] = ""
 
         # Item 1: Real progress check (substantive tool calls since last stop OR file changes).
         continuations = int(entry.get("continuations") or 0)
@@ -858,7 +885,7 @@ def evaluate_stop(harness: str, pane_id: str, payload: dict[str, Any]) -> dict[s
             f"Keep working, verify your own work, and {close_hint} when completely finished, "
             f"or `goal_close(status='needs_user', reason=...)` if only the user can unblock it."
         )
-        return {"action": "continue", "reason": reason}, True
+        return {"action": "continue", "reason": override_reason or reason}, True
 
     decision = update_ledger(_mutate)
 
@@ -915,6 +942,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         payload = read_stdin_json()
         decision = evaluate_stop(harness, pane_id, payload)
+        if decision.get("waiting_quietly") or decision.get("action") == "continue":
+            ensure_boss_watcher()
         return emit_json(format_hook_output(harness, decision))
     except Exception:
         return emit_json({})

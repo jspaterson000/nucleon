@@ -1055,6 +1055,15 @@ class BossModeTests(unittest.TestCase):
             ("git push --force origin feat/boss-mode", "irreversible_delete_overwrite"),
             ("git push -f origin feat/boss-mode", "irreversible_delete_overwrite"),
             ("git push origin +feat/boss-mode", "irreversible_delete_overwrite"),
+            ("rm -rf ../target", "irreversible_delete_overwrite"),
+            ("rm -rf ../../dist", "irreversible_delete_overwrite"),
+            ("/bin/rm -rf ~/work", "irreversible_delete_overwrite"),
+            ("git stash drop", "irreversible_delete_overwrite"),
+            ("gh repo delete o/r", "irreversible_delete_overwrite"),
+            ("gh api -X DELETE repos/o/r", "irreversible_delete_overwrite"),
+            ("gh api -X PUT repos/o/r/pulls/3/merge", "production_release_publish"),
+            ("wrangler pages deploy dist", "production_release_publish"),
+            ('rg "x" src && git push origin main', "production_release_publish"),
         ]
         for cmd, expected_cat in must_refuse:
             dialog = f"Run this command?\n  {cmd}\n> 1. Yes, run command\n  2. Yes, and always allow\n  3. No, cancel"
@@ -1081,6 +1090,8 @@ class BossModeTests(unittest.TestCase):
             "rm -rf ./dist",
             "rm -rf node_modules",
             "rm -rf web/.next",
+            "rm -rf ./node_modules .next",
+            'rg "deploy to production" docs',
         ]
         for cmd in must_allow:
             # Test BOTH agy-style (no rule above `Run this command?`) AND Claude-style (`Bash command` above `Do you want to proceed?`)
@@ -1103,6 +1114,112 @@ class BossModeTests(unittest.TestCase):
             for label, dlg in (("agy", agy_dialog), ("claude", claude_dialog)):
                 cats = self.mcp.find_reserved_prompt_matches(dlg)
                 self.assertEqual(cats, [], f"FALSE ALARM ({label}) on routine command {cmd!r}: got {cats}")
+
+    def test_reserved_command_wrapped_by_the_terminal_is_still_refused(self):
+        rule = "-" * 60
+        dialog = (
+            f"{rule}\nBash command\n  rm -rf target node_modules .next packages/web/dist\n"
+            f"  /Users/someone/work\nDo you want to proceed?\n> 1. Yes\n  2. No"
+        )
+        self.assertIn("irreversible_delete_overwrite", self.mcp.find_reserved_prompt_matches(dialog))
+        described = dialog.replace("  /Users/someone/work", "  Clean").replace(" packages/web/dist", "")
+        self.assertEqual(self.mcp.find_reserved_prompt_matches(described), [])
+
+    def _ledger(self, tmp, goals, owned=None):
+        base = {"state": "open", "goal": "job", "created_at": 1, "max_continuations": 40, "max_no_progress": 3}
+        Path(tmp, "ledger.json").write_text(json.dumps({
+            "version": 1,
+            "boss_by_tab": {"t1": {"pane_id": "w1:p1", "steered_panes": []}},
+            "owned_workers": owned or {},
+            "goals": {pid: {**base, **extra} for pid, extra in goals.items()},
+        }))
+
+    def _goal(self, tmp, pid):
+        return json.loads(Path(tmp, "ledger.json").read_text())["goals"].get(pid)
+
+    def _agent(self, pid, status, seq=1, agent="claude"):
+        return {"pane_id": pid, "tab_id": "t1", "agent": agent, "agent_status": status, "state_change_seq": seq}
+
+    def test_boss_that_ignores_a_blocked_worker_pauses(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"NUCLEON_ORCH_DIR": tmp}), \
+             mock.patch.object(self.stop, "run_nucleon_fire_and_forget"):
+            self._ledger(tmp, {"w1:p1": {}, "w1:p2": {}}, {"w1:p2": {"parent": "w1:p1"}})
+            live = {"w1:p1": self._agent("w1:p1", "working"), "w1:p2": self._agent("w1:p2", "blocked")}
+            with mock.patch.object(self.stop, "get_live_catalog", return_value=(live, live)):
+                acts = [self.stop.evaluate_stop("claude", "w1:p1", {}) for _ in range(3)]
+            self.assertIn("read_blocker", acts[0]["reason"])
+            self.assertEqual([a["action"] for a in acts], ["continue", "continue", "allow"])
+            self.assertEqual(self._goal(tmp, "w1:p1")["state"], "paused")
+
+    def test_boss_waits_quietly_for_a_sibling_it_messaged(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"NUCLEON_ORCH_DIR": tmp, "HERDR_PANE_ID": "w1:p1"}), \
+             mock.patch.object(self.stop, "run_nucleon_fire_and_forget"):
+            self._ledger(tmp, {"w1:p1": {}})
+            live = {p: self._agent(p, "working") for p in ("w1:p1", "w1:p2", "w1:p3")}
+            with mock.patch.object(self.stop, "get_live_catalog", return_value=(live, live)), \
+                 mock.patch.object(self.mcp, "get_pane_catalog", return_value=(live, live)), \
+                 mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}):
+                # A working neighbour the boss never messaged is not something it waits for.
+                self.assertEqual(self.stop.evaluate_stop("claude", "w1:p1", {})["action"], "continue")
+                self.assertTrue(self.mcp.tool_send_to_pane({"pane_id": "w1:p2", "message": "go"})["ok"])
+                self.assertTrue(self.stop.evaluate_stop("claude", "w1:p1", {}).get("waiting_quietly"))
+
+    def test_claude_background_task_list_decides_quiet_stop(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"NUCLEON_ORCH_DIR": tmp}), \
+             mock.patch.object(self.stop, "get_live_catalog", return_value=({}, {})), \
+             mock.patch.object(self.stop, "run_nucleon_fire_and_forget"):
+            self._ledger(tmp, {"w1:p1": {}})
+            busy = {"background_tasks": [{"id": "b1", "type": "shell", "status": "running"}]}
+            self.assertTrue(self.stop.evaluate_stop("claude", "w1:p1", busy).get("waiting_quietly"))
+            self.assertEqual(self._goal(tmp, "w1:p1")["reason"], load("nucleon-titles").WAITING_ON_BACKGROUND)
+            self.assertEqual(self.stop.evaluate_stop("claude", "w1:p1", {"background_tasks": []})["action"], "continue")
+            self.assertEqual(self._goal(tmp, "w1:p1")["reason"], "")
+
+    def test_idle_session_with_open_goal_is_nudged_once_then_pauses(self):
+        titles = load("nucleon-titles")
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"NUCLEON_ORCH_DIR": tmp}), \
+             mock.patch.object(titles, "_send_boss_wake", return_value=True), \
+             mock.patch.object(titles.time, "monotonic") as clock:
+            # A worker with no stop hook wakes its idle boss.
+            self._ledger(tmp, {"w1:p2": {}}, {"w1:p2": {"parent": "w1:p1"}})
+            by_id = {"w1:p1": self._agent("w1:p1", "done"), "w1:p2": self._agent("w1:p2", "idle", agent="opencode")}
+            tick = lambda: titles._nudge_stalled_goals(by_id, titles._load_boss_ledger_cached())
+            clock.return_value = 0.0
+            self.assertEqual(tick(), [])
+            clock.return_value = 50.0
+            self.assertEqual([t for t, _ in tick()], ["w1:p1"])
+            clock.return_value = 500.0
+            self.assertEqual(tick(), [])
+            # A session with no boss is nudged itself, and pauses after the no-progress limit.
+            self._ledger(tmp, {"w1:p1": {}})
+            sent = 0
+            for turn in range(6):
+                by_id = {"w1:p1": self._agent("w1:p1", "idle", seq=10 + turn)}
+                clock.return_value += 1
+                tick()
+                clock.return_value += 50
+                sent += len(tick())
+            self.assertEqual(sent, 2)
+            self.assertEqual(self._goal(tmp, "w1:p1")["state"], "paused")
+
+    def test_goal_resumes_after_the_user_answers_an_escalated_prompt(self):
+        titles = load("nucleon-titles")
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"NUCLEON_ORCH_DIR": tmp}), \
+             mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}), \
+             mock.patch.object(titles.subprocess, "run"):
+            self._ledger(tmp, {"w1:p2": {}, "w1:p3": {"state": "needs_user", "reason": "which colour?"}})
+            self.mcp.mark_pane_needs_user("w1:p2", "reserved prompt")
+            for status in ("blocked", "working"):
+                titles._reopen_answered_prompts(
+                    {p: self._agent(p, status) for p in ("w1:p2", "w1:p3")}, titles._load_boss_ledger_cached()
+                )
+            self.assertEqual(self._goal(tmp, "w1:p2")["state"], "open")
+            self.assertEqual(self._goal(tmp, "w1:p3")["state"], "needs_user")
 
     def test_wait_workers_reprompts_open_opencode_goal_and_never_nudges_paused_or_needs_user(self):
         panes = {"w1:p1": {"pane_id": "w1:p1", "tab_id": "t1"}, "w1:p2": {"pane_id": "w1:p2", "tab_id": "t1"}}

@@ -96,11 +96,12 @@ RESERVED_PROMPT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             r"(?i)("
             r"\bgh\s+release\s+(?:create|edit|upload|delete)\b"
             r"|\bgh\s+pr\s+merge\b"
+            r"|\bgh\s+api\b[^\n]*(?:-X|--method)[\s=]*(?:PUT|POST|PATCH)\b"
             r"|\b(?:npm|pnpm|yarn|cargo|poetry)\s+publish\b"
             r"|\btwine\s+upload\b"
             r"|\bdocker\s+push\b"
             r"|\bbrew\s+bump\b"
-            r"|\bwrangler\s+(?:deploy|publish)\b"
+            r"|\bwrangler\s+(?:pages\s+|versions\s+)?(?:deploy|publish)\b"
             r"|\bvercel(?:\s+\S+){0,8}\s+--prod\b"
             r"|\bterraform\s+(?:apply|destroy)\b"
             r"|\bpulumi\s+up\b"
@@ -144,6 +145,10 @@ RESERVED_PROMPT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             r"(?i)("
             r"\bfind(?:\s+\S+){0,12}\s+-delete\b"
             r"|\bkubectl\s+delete\b"
+            r"|\bgh\s+repo\s+(?:delete|archive)\b"
+            r"|\bgh\s+api\b[^\n]*(?:-X|--method)[\s=]*DELETE\b"
+            r"|\bgit(?:\s+-C\s+\S+)?\s+stash\s+(?:drop|clear)\b"
+            r"|\bshutil\.rmtree\b"
             r"|\baws\s+s3\s+(?:rm|rb)\b"
             r"|\bgit(?:\s+-C\s+\S+)?\s+reset\s+--hard\b"
             r"|\bgit(?:\s+-C\s+\S+)?\s+checkout\s+(?:HEAD\s+)?(?:--\s+)?\.(?:\s|$)"
@@ -1215,10 +1220,7 @@ def _is_safe_worktree_build_target(raw_path: str) -> bool:
     p = raw_path.strip().strip("'\"").rstrip("?.,;:'\"`)")
     if not p or p.startswith("/") or p.startswith("~") or p.startswith("$"):
         return False
-    norm = p.lstrip("./")
-    if not norm:
-        return False
-    parts = [seg for seg in norm.split("/") if seg and seg != "."]
+    parts = [seg for seg in p.split("/") if seg and seg != "."]
     if not parts or any(seg == ".." for seg in parts):
         return False
     if parts[-1] == "*" and len(parts) >= 2:
@@ -1228,7 +1230,7 @@ def _is_safe_worktree_build_target(raw_path: str) -> bool:
 
 def _check_recursive_rm_reserved(text: str) -> bool:
     """Allow `rm -rf target|dist|node_modules|.next` inside the worktree; refuse all other recursive rm."""
-    for m in re.finditer(r"(?i)(?:^|[\s;&|`(])rm\s+([^\n;|&`)]+)", text):
+    for m in re.finditer(r"(?i)(?:^|[\s;&|`(/])rm\s+([^\n;|&`)]+)", text):
         arg_str = m.group(1)
         try:
             tokens = shlex.split(arg_str)
@@ -1260,27 +1262,62 @@ def _check_recursive_rm_reserved(text: str) -> bool:
     return False
 
 
+READ_ONLY_TEXT_COMMAND_RE = re.compile(r"(?i)^\s*(?:rg|grep|git\s+grep|git\s+log|git\s+commit)\b")
+
+
+def _drop_search_text(body: str) -> str:
+    """Remove quoted search patterns and commit messages, which name topics, not actions.
+
+    Lines that chain, pipe, redirect or substitute commands are left whole.
+    """
+    return "\n".join(
+        re.sub(r"\"[^\"]*\"|'[^']*'", "''", line)
+        if READ_ONLY_TEXT_COMMAND_RE.match(line) and not re.search(r"[;&|`$<>]", line)
+        else line
+        for line in body.splitlines()
+    )
+
+
+def _rejoin_wrapped_lines(body: str, width: int) -> list[str]:
+    """Return `body` with terminal-wrapped lines rejoined (spaced, then unspaced).
+
+    A line was wrapped only if the next word would not have fitted in `width`.
+    """
+    spaced = ""
+    tight = ""
+    prev = ""
+    for line in body.splitlines():
+        words = line.split()
+        wrapped = bool(prev.strip() and words) and len(prev.rstrip()) + 1 + len(words[0]) > width - 4
+        spaced += (" " + line.strip()) if wrapped else ("\n" + line)
+        tight += line.strip() if wrapped else ("\n" + line)
+        prev = line
+    return [spaced, tight]
+
+
 def find_reserved_prompt_matches(prompt_text: str) -> list[str]:
     """Return reserved-for-user category names matching the ACTIVE dialog ONLY
     (backstop for clear matches, not a guarantee).
     """
     dialog_body, _opts, dialog_full = extract_active_dialog(prompt_text)
-    target_text = dialog_body or dialog_full
+    body = dialog_body or dialog_full
+    width = max((len(line.rstrip()) for line in prompt_text.splitlines()), default=0)
+    variants = [_drop_search_text(v) for v in (body, *_rejoin_wrapped_lines(body, width))]
     matches: list[str] = []
 
     if FOLDER_OR_HOOK_TRUST_RE.search(dialog_full):
         matches.append("folder_or_hook_trust")
 
     for category, pat in RESERVED_PROMPT_PATTERNS:
-        if pat.search(target_text) and category not in matches:
+        if any(pat.search(v) for v in variants) and category not in matches:
             matches.append(category)
 
-    for cat in _check_git_push_reserved(target_text):
-        if cat not in matches:
-            matches.append(cat)
-
-    if _check_recursive_rm_reserved(target_text) and "irreversible_delete_overwrite" not in matches:
-        matches.append("irreversible_delete_overwrite")
+    for variant in variants:
+        for cat in _check_git_push_reserved(variant):
+            if cat not in matches:
+                matches.append(cat)
+        if _check_recursive_rm_reserved(variant) and "irreversible_delete_overwrite" not in matches:
+            matches.append("irreversible_delete_overwrite")
 
     return matches
 
@@ -1352,6 +1389,29 @@ def read_blocker_prompt_text(pane_id: str) -> tuple[bool, str, dict[str, Any]]:
     return read_pane_text(pane_id, source="recent", lines=40)
 
 
+def ensure_boss_watcher() -> None:
+    """Start the detached boss watcher. A second copy exits at once because of its lock."""
+    script = pathlib.Path(__file__).resolve().parent / "nucleon-titles"
+    if not script.is_file():
+        return
+    try:
+        with (state_root() / "boss-watch.lock").open("a+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # already running, or no boss state yet
+    try:
+        subprocess.Popen(
+            [sys.executable, str(script), "--watch-bosses"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            cwd=str(pathlib.Path.home()),
+        )
+    except OSError:
+        pass
+
+
 def mark_pane_needs_user(pane_id: str, reason: str) -> None:
     """Mark a pane as needing the user in `ledger.json` and sync display token."""
     now = int(time.time())
@@ -1362,7 +1422,8 @@ def mark_pane_needs_user(pane_id: str, reason: str) -> None:
         goals[pane_id] = {
             "goal": str(cur.get("goal") or ""),
             "state": "needs_user",
-            "reason": " ".join(reason.split())[:200],
+            # nucleon-titles reopens the goal once the user answers a "prompt: " entry.
+            "reason": "prompt: " + " ".join(reason.split())[:190],
             "set_by": str(cur.get("set_by") or "boss"),
             "created_at": int(cur.get("created_at") or now),
             "updated_at": now,
@@ -1572,6 +1633,25 @@ def tool_read_pane(args: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "pane_id": pane_id, "source": source, "text": text}
 
 
+def _record_steered_pane(boss_pane: str, pane_id: str, tab_id: str) -> None:
+    """Remember a pane its tab's boss has messaged, so the boss can wait for it quietly."""
+    def _mut(ledger: dict[str, Any]):
+        entry = (ledger.get("boss_by_tab") or {}).get(tab_id)
+        if (
+            not isinstance(entry, dict)
+            or entry.get("pane_id") != boss_pane
+            or pane_id == boss_pane
+            or pane_id in (ledger.get("owned_workers") or {})
+            or pane_id in (entry.get("steered_panes") or [])
+        ):
+            return None, False
+        entry["steered_panes"] = [*(entry.get("steered_panes") or []), pane_id]
+        return None, True
+
+    if tab_id and ledger_path().is_file():
+        update_ledger(_mut)
+
+
 def tool_send_to_pane(args: dict[str, Any]) -> dict[str, Any]:
     pane_id = str(args.get("pane_id") or "").strip()
     message = str(args.get("message") or "").strip()
@@ -1606,6 +1686,8 @@ def tool_send_to_pane(args: dict[str, Any]) -> dict[str, Any]:
     else:
         cmd.append("--no-wait")
     res = run_nucleon(cmd, timeout=(timeout_ms / 1000.0 + 15.0) if wait else 30.0)
+    if res.get("ok", True):
+        _record_steered_pane(self_pane, pane_id, pane_tab_id(self_pane, panes, agents))
     if handoff_path:
         res["handoff_file"] = str(handoff_path)
     return res
@@ -3150,6 +3232,8 @@ def handle_rpc(msg: dict[str, Any]) -> None:
         try:
             result = fn(arguments)
             is_err = not bool(result.get("ok", True))
+            if not is_err and name in ("goal_set", "orch_claim_boss", "orch_spawn_worker"):
+                ensure_boss_watcher()
             send_jsonrpc({
                 "jsonrpc": "2.0",
                 "id": req_id,
