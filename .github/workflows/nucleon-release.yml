@@ -1,6 +1,6 @@
-name: Nucleonic release
+name: Nucleon release
 
-# Every push to main publishes a build. `nucleonic update` then offers it to all users.
+# Every push to main publishes a build. `nucleon update` (and legacy `nucleonic update`) offers it to all users.
 on:
   push:
     branches: [main]
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nucleonic-release
+  group: nucleon-release
   cancel-in-progress: false
 
 env:
@@ -30,14 +30,13 @@ jobs:
       - id: id
         run: echo "build_id=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d%H%M)-$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
       - name: Test helpers and release tooling
-        run: python3 -m unittest scripts.test_nucleonic
+        run: python3 -m unittest scripts.test_nucleon
 
   build:
     needs: identify
     strategy:
       matrix:
         include:
-          # One runner builds both macOS versions, because hosted macOS runners are scarce.
           - { name: macos, os: macos-latest, targets: 'aarch64-apple-darwin,x86_64-apple-darwin' }
           - { name: linux-x86_64, os: ubuntu-latest, targets: x86_64-unknown-linux-musl }
           - { name: linux-aarch64, os: ubuntu-latest, targets: aarch64-unknown-linux-musl }
@@ -73,13 +72,13 @@ jobs:
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
         with:
-          key: nucleonic-${{ matrix.name }}
+          key: nucleon-${{ matrix.name }}
       - name: Remove Zig caches
         run: rm -rf .zig-cache vendor/libghostty-vt/.zig-cache vendor/libghostty-vt/zig-out
       - name: Test setup and updates
         if: runner.os == 'macOS'
         run: |
-          cargo test --locked --bin herdr -- cli::setup cli::nucleonic_install update::
+          cargo test --locked --bin herdr -- cli::setup cli::nucleon_install update::
       - name: Build
         env:
           TARGETS: ${{ matrix.targets }}
@@ -90,13 +89,13 @@ jobs:
             cargo build --release --locked --target "$target"
             arch="${target%%-*}"
             case "$target" in
-              *-apple-darwin) cp "target/$target/release/herdr" "dist/nucleonic-macos-$arch" ;;
-              *) cp "target/$target/release/herdr" "dist/nucleonic-linux-$arch" ;;
+              *-apple-darwin) cp "target/$target/release/herdr" "dist/nucleon-macos-$arch" ;;
+              *) cp "target/$target/release/herdr" "dist/nucleon-linux-$arch" ;;
             esac
           done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: nucleonic-${{ matrix.name }}
+          name: nucleon-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 
@@ -125,20 +124,22 @@ jobs:
             echo "$TAG is already published"
             exit 0
           fi
-          gh release download --pattern nucleonic.json --output previous.json || true
+          gh release download --pattern nucleon.json --output previous.json || \
+            gh release download --pattern nucleonic.json --output previous.json || true
           SINCE="$(python3 -c 'import json; print(json.load(open("previous.json"))["commit"])' 2>/dev/null || true)"
           if [ -n "$SINCE" ] && git merge-base --is-ancestor "$SINCE" HEAD 2>/dev/null; then
             git log --no-merges --format='- %s' "$SINCE..HEAD" > notes.md
           else
             git log -1 --format='- %s' > notes.md
           fi
-          python3 scripts/nucleonic_release.py \
+          python3 scripts/nucleon_release.py \
             --build-id "$BUILD_ID" --commit "$GITHUB_SHA" \
             --built-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --notes-file notes.md --asset-dir assets --previous previous.json \
             --download-base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" \
-            --output assets/nucleonic.json
+            --output assets/nucleon.json
+          # Also publish legacy nucleonic.json alias so existing nucleonic installs self-upgrade seamlessly.
+          cp assets/nucleon.json assets/nucleonic.json
           cp contrib/install.sh assets/install.sh
-          # Upload to a draft first, so users never see a release with missing files.
-          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Nucleonic $BUILD_ID" --notes-file notes.md assets/*
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Nucleon $BUILD_ID" --notes-file notes.md assets/*
           gh release edit "$TAG" --draft=false --latest

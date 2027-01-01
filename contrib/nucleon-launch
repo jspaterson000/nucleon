@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Nucleonic multi-host session launcher popup (Cmd+N / Alt+N).
+"""Nucleon multi-host session launcher popup (Cmd+N / Alt+N).
 
 Keeps this machine first so interactive sessions retain native browser/desktop access,
-while showing live CPU / free-memory metrics from $NUCLEONIC_HOST_METRICS_DIR (default
+while showing live CPU / free-memory metrics from $NUCLEON_HOST_METRICS_DIR (default
 ~/.local/state/compute) and mirroring ~/dev/<repo> when opening a shell on a remote host.
 
-On-demand / auto-sleeping cloud workers configured in ~/.config/nucleonic/wakeable.json
+On-demand / auto-sleeping cloud workers configured in ~/.config/nucleon/wakeable.json
 appear even when disabled in Herdr while sleeping, and wake automatically on selection.
 """
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -22,7 +23,9 @@ if Path('/opt/homebrew/bin').is_dir():
 H = os.environ.get('HERDR_BIN_PATH', 'herdr')
 APPLE, LINUX = '\uf179', '\ue712'
 METRICS_DIR = Path(
-    os.environ.get('NUCLEONIC_HOST_METRICS_DIR') or str(Path.home() / '.local/state/compute')
+    os.environ.get('NUCLEON_HOST_METRICS_DIR')
+    or os.environ.get('NUCLEONIC_HOST_METRICS_DIR')
+    or str(Path.home() / '.local/state/compute')
 )
 STALE_MS = 60_000
 
@@ -37,7 +40,7 @@ def is_safe_segment(value):
 
 
 def sanitize_dev_root(raw):
-    """Validate NUCLEONIC_DEV_ROOT as a safe relative path under $HOME (default: 'dev')."""
+    """Validate NUCLEON_DEV_ROOT as a safe relative path under $HOME (default: 'dev')."""
     text = (raw or '').strip()
     if text.startswith('~/'):
         text = text[2:]
@@ -50,7 +53,9 @@ def sanitize_dev_root(raw):
     return 'dev'
 
 
-DEV_ROOT = sanitize_dev_root(os.environ.get('NUCLEONIC_DEV_ROOT', 'dev'))
+DEV_ROOT = sanitize_dev_root(
+    os.environ.get('NUCLEON_DEV_ROOT') or os.environ.get('NUCLEONIC_DEV_ROOT') or 'dev'
+)
 
 
 def run(args, **kwargs):
@@ -65,7 +70,11 @@ def run(args, **kwargs):
 def load_wakeable():
     """Return {lowercase_label: wake_command_list_or_None} from wakeable config."""
     out = {}
-    for rel in ('.config/nucleonic/wakeable.json', '.config/herdr/devbox.json'):
+    for rel in (
+        '.config/nucleon/wakeable.json',
+        '.config/nucleonic/wakeable.json',
+        '.config/herdr/devbox.json',
+    ):
         path = Path.home() / rel
         if not path.exists():
             continue
@@ -194,10 +203,10 @@ def short(path, limit=44):
     return path
 
 
-def pick(lines, header):
+def pick(lines, header, prompt='New shell on › '):
     result = subprocess.run(
         ['fzf', '--layout=reverse', '--no-info', '--no-sort', '--cycle',
-         '--prompt=New shell on › ', '--header=' + header, '--header-first',
+         '--prompt=' + prompt, '--header=' + header, '--header-first',
          '--pointer=▌', '--marker=', '--no-scrollbar',
          '--color=prompt:4:bold,header:8,pointer:4,hl:4,hl+:4:bold,bg+:-1,fg+:15:bold'],
         input='\n'.join(lines) + '\n', text=True, stdout=subprocess.PIPE)
@@ -206,6 +215,103 @@ def pick(lines, header):
             return None
         raise RuntimeError('Could not open the chooser.')
     return result.stdout.rstrip('\n')
+
+
+def _is_restricted_cwd(cwd_path):
+    patterns = []
+    raw_env = os.environ.get('NUCLEON_RESTRICTED_PATHS') or os.environ.get('NUCLEONIC_RESTRICTED_PATHS') or ''
+    for item in raw_env.split(','):
+        if item.strip():
+            patterns.append(item.strip())
+    for rel in ('.config/nucleon/policy.json', '.config/nucleonic/policy.json'):
+        p = Path.home() / rel
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding='utf-8'))
+                if isinstance(data, dict):
+                    for key in ('restricted_paths', 'restricted_substrings'):
+                        for v in data.get(key) or []:
+                            if isinstance(v, str) and v.strip():
+                                patterns.append(v.strip())
+            except (OSError, ValueError):
+                pass
+            break
+    if not patterns:
+        return False
+    parts_l = [part.lower() for part in Path(cwd_path).parts]
+    full_l = str(Path(cwd_path)).lower()
+    for pat in patterns:
+        pl = pat.lower()
+        if '/' in pl:
+            if full_l == pl.rstrip('/') or full_l.startswith(pl.rstrip('/') + '/'):
+                return True
+        elif any(s == pl or s.startswith(pl + '-') or s.startswith(pl + '_') for s in parts_l):
+            return True
+    return False
+
+
+def _has_cli(cmd):
+    if not cmd:
+        return True
+    if shutil.which(cmd):
+        return True
+    for extra in (Path.home() / '.local/bin', Path.home() / '.opencode/bin'):
+        if (extra / cmd).is_file():
+            return True
+    return False
+
+
+def harness_profiles(is_local, cwd_path):
+    """Return selectable installed harness profiles for the target machine."""
+    restricted = _is_restricted_cwd(cwd_path)
+    candidates = [
+        ('shell', 'Shell', 'plain interactive shell', None, None, False),
+        ('agy', '✦  Antigravity', 'Google Gemini / Antigravity CLI', 'agy', None, False),
+        ('codex', '◇  Codex', 'OpenAI Codex CLI', 'codex', None, False),
+        ('claude', '◆  Claude Code', 'Anthropic Claude Code CLI', 'claude', None, False),
+        (
+            'opencode-deepseek',
+            '◉  OpenCode · DeepSeek Flash',
+            'OpenCode TUI on DeepSeek Flash',
+            'opencode',
+            ('deepseek', 'flash'),
+            True,
+        ),
+    ]
+    if is_local:
+        candidates.append((
+            'near-repl',
+            '◈  NEAR · KVM REPL',
+            'near · isolated KVM microVM REPL',
+            'near',
+            ('near-vm', 'near·vm'),
+            True,
+        ))
+    candidates.append(
+        ('dsh', '◉  DeepSeek CLI (dsh)', 'first-party DeepSeek Harness', 'dsh', ('deepseek', 'dsh'), True)
+    )
+    items = []
+    for key, label, desc, cmd, brand, needs_policy in candidates:
+        if needs_policy and restricted:
+            continue
+        if is_local and cmd and not _has_cli(cmd):
+            continue
+        items.append((key, label, desc, cmd, brand))
+    return items
+
+
+def pick_harness(is_local, machine_name, path):
+    profiles = harness_profiles(is_local, path)
+    label_w = max(len(item[1]) for item in profiles)
+    rows = {}
+    for item in profiles:
+        key, label, desc, _, _ = item
+        rows[f'{label:<{label_w}}   {desc}'] = item
+    header = f'{machine_name} · {short(path)}\nenter launch · esc plain shell'
+    choice = pick(list(rows), header, prompt='Harness › ')
+    if not choice or choice not in rows:
+        return None
+    return rows[choice]
 
 
 def main():
@@ -262,9 +368,11 @@ def main():
             subprocess.run(cmd, check=True)
     path = (here_cwd if machine is local
             else (remote_target_dir(machine, repo_name) if remote else str(Path.home())))
+    harness = pick_harness(machine is local, machine['name'], path)
     command = [H] + (['--machine', machine['id']] if remote else [])
     created = json.loads(run(command + ['workspace', 'create', '--cwd', path, '--focus']))
     workspace_id = created['result']['workspace']['workspace_id']
+    pane_id = created['result']['root_pane']['pane_id']
     tags = ['--token', 'session_kind=shell']
     origin = os.environ.get('HERDR_ACTIVE_PANE_ID')
     if origin:
@@ -272,8 +380,19 @@ def main():
                        '--token', 'launch_origin=' + origin, '--ttl-ms', '30000'])
     run(command + ['workspace', 'report-metadata', workspace_id,
                    '--source', 'herdr-launch-kind'] + tags)
-    run(command + ['pane', 'report-metadata', created['result']['root_pane']['pane_id'],
+    run(command + ['pane', 'report-metadata', pane_id,
                    '--source', 'herdr-launch-kind'] + tags)
+    if harness and harness[3]:
+        launch_cmd = harness[3]
+        brand_info = harness[4]
+        if brand_info:
+            run(command + [
+                'pane', 'report-metadata', pane_id,
+                '--source', 'nucleon-launch-brand',
+                '--token', f'agent_brand={brand_info[0]}',
+                '--token', f'model={brand_info[1]}',
+            ])
+        run(command + ['pane', 'send-text', pane_id, launch_cmd + '\r'])
 
 
 if __name__ == '__main__':

@@ -1,5 +1,5 @@
-Nucleonic
-Copyright (c) 2026 Nucleonic contributors
+Nucleon
+Copyright (c) 2026 Nucleon contributors
 
 This product is a modified derivative fork of Herdr (https://github.com/herdrdev/herdr),
 originally licensed under the Apache License, Version 2.0 (see LICENSE).
@@ -18,10 +18,13 @@ Summary of modifications from upstream Herdr v0.9.5:
   `sidebar.rs`, `src/ui.rs`), including dynamic multi-machine height, live host CPU% pills,
   and muted `sleeping ○` display for disabled wakeable cloud workers.
 - Added 1-chord keyboard triage and attention-jump/bounce navigation (`src/client/shell/input.rs`, `context_menu.rs`).
-- Added an interactive terminal setup wizard (`src/cli/setup.rs`, `herdr setup` / `nucleonic setup`).
-- Added optional helper scripts, config example, installer (`contrib/`, including
-  `nucleonic-telemetry`, `nucleonic-launch`, `nucleonic-metrics`,
-  `nucleonic-cloud-wake.example`, and `remote-workers.md`), and forecast helper (`tools/herdr-forecast`).
-- Updated `README.md` and `README.zh-CN.md` for Nucleonic.
+- Added an interactive terminal setup wizard (`src/cli/setup.rs`, `herdr setup` / `nucleon setup`).
+- Added Quick Ask (`src/client/shell/quick_ask.rs`), account management (`src/client/shell/usage_accounts.rs`),
+  multi-harness Split & Steer picker (`src/client/shell/harness_picker.rs`), `pane siblings` / `agent steer` CLI,
+  `Agent::DeepSeek` detection, and optional helper scripts, config example, `nucleon` skill, and installer
+  (`contrib/`, including `nucleon-telemetry`, `nucleon-launch`, `nucleon-metrics`, `nucleon-mcp`,
+  `nucleon-pane-context`, `nucleon-cloud-wake.example`, and `remote-workers.md`),
+  plus forecast helper (`tools/herdr-forecast`).
+- Updated `README.md` and `README.zh-CN.md` for Nucleon.
 
-Nucleonic is not affiliated with or endorsed by Herdr, Anthropic, OpenAI, Google, or Cursor.
+Nucleon is not affiliated with or endorsed by Herdr, Anthropic, OpenAI, Google, or Cursor.

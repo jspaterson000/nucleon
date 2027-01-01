@@ -44,8 +44,11 @@ impl ClientShellState {
                     .flatten()
             })
             .and_then(|snapshot| {
-                let members =
-                    super::tab_sessions::members(snapshot, pane_id, self.config.agent_first_sidebar);
+                let members = super::tab_sessions::members(
+                    snapshot,
+                    pane_id,
+                    self.config.agent_first_sidebar,
+                );
                 // Prefer the most urgent member's focus if it has one, else lead/any member.
                 let mut candidates: Vec<_> = members
                     .into_iter()
@@ -756,6 +759,7 @@ impl ClientShellState {
                     self.hits.global_launcher,
                     menu,
                     snapshot,
+                    self.config.agent_first_sidebar,
                     &self.config.palette,
                 )?;
                 occlusion.cover(rendered.area);
@@ -775,6 +779,7 @@ impl ClientShellState {
                 self.hits.overlay_primary = rendered.primary;
                 self.hits.overlay_clear = rendered.clear;
                 self.hits.overlay_cancel = rendered.cancel;
+                self.hits.overlay_area = rendered.area;
                 self.hits.navigator_popup = rendered.navigator_popup;
                 self.hits.navigator_search = rendered.navigator_search;
                 self.hits.navigator_rows = rendered.navigator_rows;
@@ -789,6 +794,7 @@ impl ClientShellState {
                 self.hits.settings_popup = rendered.settings_popup;
                 self.hits.settings_tabs = rendered.settings_tabs;
                 self.hits.settings_choices = rendered.settings_choices;
+                self.hits.usage_editor_rows = rendered.usage_editor_rows;
                 self.hits.product_announcement_scrollbar = rendered.product_announcement_scrollbar;
                 self.hits.product_announcement_scroll_metrics =
                     rendered.product_announcement_scroll_metrics;

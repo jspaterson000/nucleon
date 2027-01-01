@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the rolling Nucleonic update manifest (`nucleonic.json`) for one release."""
+"""Write the rolling Nucleon update manifest (`nucleon.json`) for one release."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def build_manifest(
 ) -> dict[str, Any]:
     assets = {}
     for target in TARGETS:
-        name = f"nucleonic-{target}"
+        name = f"nucleon-{target}"
         digest = hashlib.sha256((asset_dir / name).read_bytes()).hexdigest()
         assets[target] = {"url": f"{download_base}/{name}", "sha256": digest}
     build = {
@@ -53,7 +53,6 @@ def build_manifest(
         ),
         "assets": assets,
     }
-    # Older clients look up their own build here when they set up an SSH machine.
     builds = {build_id: build}
     for old_id, old in ((previous or {}).get("builds") or {}).items():
         if len(builds) < KEPT_BUILDS:
@@ -61,7 +60,7 @@ def build_manifest(
     return {
         "channel": "preview",
         "build_id": build_id,
-        "notes": notes.strip() or f"Nucleonic build {build_id}",
+        "notes": notes.strip() or f"Nucleon build {build_id}",
         **build,
         "builds": builds,
     }

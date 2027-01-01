@@ -251,6 +251,7 @@ impl ClientShellState {
                 if action == crate::protocol::ClientShellCommandAction::Popup {
                     if self.config.agent_first_sidebar
                         && (command.command.contains("herdr-launch")
+                            || command.command.contains("nucleon-launch")
                             || command.command.contains("nucleonic-launch"))
                     {
                         self.arm_session_launch();
@@ -688,6 +689,13 @@ impl ClientShellState {
                 let mut outcome = ClientShellInput::default();
                 let repaint = self.complete_pane_scroll(pane_id, serial, result, &mut outcome);
                 return (repaint, outcome.actions);
+            }
+            PendingEndpointKind::QuickAskPaneContext => {
+                let repaint = self.complete_quick_ask_pane_context(result);
+                return (repaint, Vec::new());
+            }
+            PendingEndpointKind::HarnessLaunch(launch) => {
+                return self.complete_harness_launch(*launch, result);
             }
             PendingEndpointKind::SelectionCopy => {
                 return match result {

@@ -116,8 +116,8 @@ fn write_requested_help(
 
 fn setup_command() -> Command {
     Command::new("setup")
-        .about("Launch the interactive Nucleonic terminal setup wizard")
-        .arg(flag("defaults").help("Write recommended Nucleonic defaults without launching the TUI"))
+        .about("Launch the interactive Nucleon terminal setup wizard")
+        .arg(flag("defaults").help("Write recommended Nucleon defaults without launching the TUI"))
         .arg(flag("print-config").help("Print the generated config.toml to stdout and exit"))
 }
 

@@ -783,10 +783,31 @@ pub(super) fn agent_row(
             "2" => Some(("²".to_owned(), Color::Rgb(212, 169, 95))),
             _ => None,
         });
-    let default_glyph = agent
-        .agent
+    let agent_brand = tokens
+        .get("agent_brand")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
+    let effective_brand = agent_brand
         .as_deref()
+        .or_else(|| {
+            let model = model_name.as_deref()?;
+            if model.contains("near·mac") || model.contains("near-mac") {
+                Some("near-mac")
+            } else if model.contains("near·vm")
+                || model.contains("near-vm")
+                || model.contains("near")
+            {
+                Some("near-vm")
+            } else if model.contains("deepseek") || model == "flash" || model.starts_with("v4") {
+                Some("deepseek")
+            } else {
+                None
+            }
+        })
+        .or(agent.agent.as_deref());
+    let default_glyph = effective_brand
         .and_then(default_agent_glyph)
+        .or_else(|| agent.agent.as_deref().and_then(default_agent_glyph))
         .map(str::to_owned);
     let glyph = tokens
         .get("agent_icon")
@@ -794,7 +815,7 @@ pub(super) fn agent_row(
         .cloned()
         .or(default_glyph);
     let agent_icons = glyph.as_ref().map(|glyph| {
-        let color = icon_brand_color(glyph, agent.agent.as_deref(), config.palette.subtext0);
+        let color = icon_brand_color(glyph, effective_brand, config.palette.subtext0);
         AgentIcon {
             glyph: super::usage::client_provider_glyph(glyph).to_owned(),
             color,
@@ -835,9 +856,67 @@ pub(super) fn agent_row(
 
     let auto_focus = tokens
         .get("session_focus")
+        .or_else(|| tokens.get("orch_task"))
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
         .map(str::to_owned);
+
+    let orch_role = tokens
+        .get("orch_role")
+        .map(|v| v.trim().to_ascii_lowercase());
+    let mut compact_title = compact_title;
+    if orch_role.as_deref() == Some("orchestrator") {
+        let worker_count = snapshot
+            .agents
+            .iter()
+            .filter(|candidate| {
+                candidate.pane_id != agent.pane_id
+                    && candidate.tokens.iter().any(|(k, v)| {
+                        (k == "orch_parent" && v == &agent.pane_id)
+                            || (k == "orch_id"
+                                && v == &agent.pane_id
+                                && candidate
+                                    .tokens
+                                    .iter()
+                                    .any(|(rk, rv)| rk == "orch_role" && rv == "worker"))
+                    })
+            })
+            .count();
+        let prefix = if worker_count > 0 {
+            format!("◎{worker_count}w ")
+        } else {
+            "◎ ".to_owned()
+        };
+        if !compact_title.starts_with('◎') {
+            compact_title = format!("{prefix}{compact_title}");
+            if let Some(first_row) = rows.first_mut() {
+                if let Some(tok) = first_row
+                    .iter_mut()
+                    .find(|t| matches!(t.kind, crate::ui::ResolvedTokenKind::Custom(_)))
+                {
+                    if let crate::ui::ResolvedTokenKind::Custom(ref mut text) = tok.kind {
+                        if !text.starts_with('◎') {
+                            *text = format!("{prefix}{text}");
+                        }
+                    }
+                }
+            }
+        }
+    } else if orch_role.as_deref() == Some("worker") && !compact_title.starts_with('└') {
+        compact_title = format!("└ {compact_title}");
+        if let Some(first_row) = rows.first_mut() {
+            if let Some(tok) = first_row
+                .iter_mut()
+                .find(|t| matches!(t.kind, crate::ui::ResolvedTokenKind::Custom(_)))
+            {
+                if let crate::ui::ResolvedTokenKind::Custom(ref mut text) = tok.kind {
+                    if !text.starts_with('└') {
+                        *text = format!("└ {text}");
+                    }
+                }
+            }
+        }
+    }
 
     Some(AgentRow {
         pane_id: agent.pane_id.clone(),
@@ -871,7 +950,14 @@ pub(super) fn session_row(
     triage: &TriageState,
 ) -> Option<AgentRow> {
     let mut lead = agent_row(snapshot, pane_id, config, machine, endpoint_id, triage)?;
-    let others = super::tab_sessions::members(snapshot, pane_id, config.agent_first_sidebar)
+    let tab_members = super::tab_sessions::members(snapshot, pane_id, config.agent_first_sidebar);
+    let peer_steered = tab_members.iter().any(|member| {
+        member
+            .tokens
+            .iter()
+            .any(|(k, v)| k == "peer_role" && v == "driver")
+    });
+    let others = tab_members
         .into_iter()
         .filter(|member| member.pane_id != pane_id)
         .filter_map(|member| {
@@ -947,7 +1033,8 @@ pub(super) fn session_row(
     lead.agent_icons
         .extend(others.into_iter().flat_map(|row| row.agent_icons));
     if let Some(lead_label) = lead_label.filter(|_| labels.len() > 1) {
-        let joined = labels.join(" / ");
+        let sep = if peer_steered { " ⇄ " } else { " / " };
+        let joined = labels.join(sep);
         for token in lead.rows.iter_mut().flatten() {
             if let crate::ui::ResolvedTokenKind::Custom(text) = &mut token.kind {
                 if *text == lead_label {
@@ -965,6 +1052,8 @@ fn default_agent_glyph(agent: &str) -> Option<&'static str> {
         "claude" | "claude-code" => Some("◆"),
         "codex" | "openai-codex" => Some("◇"),
         "agy" | "antigravity" | "antigravity-cli" | "gemini" => Some("✦"),
+        "deepseek" | "dsh" | "deepseek-cli" | "deepseek-tui" | "deepcode" => Some("◉"),
+        "near" | "near-vm" | "near-lab" | "near-mac" => Some("◈"),
         "opencode" => Some("◈"),
         "cursor" => Some("▸"),
         _ => None,
@@ -973,10 +1062,23 @@ fn default_agent_glyph(agent: &str) -> Option<&'static str> {
 
 /// Brand colour for either a custom PUA logo glyph or a universal Unicode provider glyph.
 fn icon_brand_color(glyph: &str, agent: Option<&str>, fallback: Color) -> Color {
+    // Explicit agent/model brand overrides neutral OpenCode glyphs so DeepSeek & NEAR stand out.
+    if let Some(kind) = agent {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "deepseek" | "dsh" | "deepseek-cli" | "deepseek-tui" | "deepcode" => {
+                return Color::Rgb(77, 107, 254); // DeepSeek cobalt
+            }
+            "near-mac" => return Color::Rgb(226, 185, 100), // NEAR Mac guarded amber
+            "near" | "near-vm" | "near-lab" => return Color::Rgb(127, 181, 181), // NEAR remote VM teal
+            _ => {}
+        }
+    }
     if glyph.contains('\u{f5003}') || glyph == "◆" {
         Color::Rgb(218, 119, 86) // Claude
     } else if glyph.contains('\u{f5002}') || glyph == "◇" {
         Color::Rgb(242, 242, 240) // Codex
+    } else if glyph == "◉" {
+        Color::Rgb(77, 107, 254) // DeepSeek
     } else if glyph.contains('\u{f5004}') || glyph == "◈" {
         Color::Rgb(207, 207, 207) // OpenCode
     } else if glyph.contains('\u{f5005}') || glyph == "✦" {
@@ -1961,5 +2063,116 @@ mod status_tests {
         .expect("narrow tooltip");
         assert!(narrow_card.right() <= narrow.right());
         assert!(narrow_card.bottom() <= narrow.bottom());
+    }
+
+    #[test]
+    fn deepseek_near_brands_and_orchestrator_steering_indicators_render() {
+        let mut config = ClientShellConfig::from_config(&Config::default());
+        config.agent_first_sidebar = true;
+        let triage = TriageState::default();
+        let mut snapshot = crate::client::shell::tests::snapshot();
+        snapshot.agents = vec![
+            crate::protocol::ClientShellAgent {
+                pane_id: "ws_1:p1".into(),
+                workspace_id: "ws_1".into(),
+                tab_id: "tab_1".into(),
+                name: None,
+                display_agent: None,
+                agent: Some("agy".into()),
+                title: Some("Lead session".into()),
+                terminal_title: None,
+                terminal_title_stripped: None,
+                agent_status: AgentStatus::Working,
+                state_change_seq: 1,
+                state_labels: vec![],
+                tokens: vec![
+                    ("session_title".into(), "Lead session".into()),
+                    ("orch_role".into(), "orchestrator".into()),
+                    ("orch_id".into(), "ws_1:p1".into()),
+                ],
+                focused: true,
+            },
+            crate::protocol::ClientShellAgent {
+                pane_id: "ws_1:p2".into(),
+                workspace_id: "ws_1".into(),
+                tab_id: "tab_1".into(),
+                name: None,
+                display_agent: None,
+                agent: Some("opencode".into()),
+                title: Some("Companion".into()),
+                terminal_title: None,
+                terminal_title_stripped: None,
+                agent_status: AgentStatus::Idle,
+                state_change_seq: 1,
+                state_labels: vec![],
+                tokens: vec![
+                    ("agent_brand".into(), "deepseek".into()),
+                    ("model".into(), "flash".into()),
+                    ("peer_role".into(), "driver".into()),
+                    ("peer_target".into(), "ws_1:p1".into()),
+                ],
+                focused: false,
+            },
+            crate::protocol::ClientShellAgent {
+                pane_id: "ws_1:p3".into(),
+                workspace_id: "ws_1".into(),
+                tab_id: "tab_2".into(),
+                name: None,
+                display_agent: None,
+                agent: Some("deepseek".into()),
+                title: Some("Device tool".into()),
+                terminal_title: None,
+                terminal_title_stripped: None,
+                agent_status: AgentStatus::Working,
+                state_change_seq: 1,
+                state_labels: vec![],
+                tokens: vec![
+                    ("session_title".into(), "Device tool".into()),
+                    ("agent_brand".into(), "near-mac".into()),
+                    ("model".into(), "near·mac".into()),
+                    ("orch_role".into(), "worker".into()),
+                    ("orch_parent".into(), "ws_1:p1".into()),
+                    ("orch_task".into(), "Flash firmware over USB".into()),
+                ],
+                focused: false,
+            },
+        ];
+
+        let lead = session_row(
+            &snapshot,
+            "ws_1:p1",
+            &config,
+            None,
+            &ClientEndpointId::Local,
+            &triage,
+        )
+        .expect("lead session row");
+        assert!(
+            lead.compact_title.starts_with("◎1w "),
+            "expected orchestrator worker badge: {}",
+            lead.compact_title
+        );
+        assert_eq!(lead.agent_icons.len(), 2);
+        assert_eq!(lead.agent_icons[1].color, Color::Rgb(77, 107, 254));
+
+        let worker = session_row(
+            &snapshot,
+            "ws_1:p3",
+            &config,
+            None,
+            &ClientEndpointId::Local,
+            &triage,
+        )
+        .expect("worker session row");
+        assert!(
+            worker.compact_title.starts_with("└ "),
+            "expected worker tree prefix: {}",
+            worker.compact_title
+        );
+        assert_eq!(
+            worker.auto_focus.as_deref(),
+            Some("Flash firmware over USB")
+        );
+        assert_eq!(worker.agent_icons[0].color, Color::Rgb(226, 185, 100));
     }
 }

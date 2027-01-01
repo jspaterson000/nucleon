@@ -466,6 +466,21 @@ impl ClientShellState {
                 }
                 true
             }
+            Some(ClientShellOverlay::UsageAccountEditor(editor)) => match editor.mode {
+                UsageAccountEditorMode::Add | UsageAccountEditorMode::Edit { .. } => {
+                    match editor.focused_field {
+                        0 => editor.provider.insert(text),
+                        1 => editor.tag.insert(text),
+                        _ => editor.color.insert(text),
+                    };
+                    true
+                }
+                UsageAccountEditorMode::RestoreHidden { .. } => false,
+            },
+            Some(ClientShellOverlay::QuickAsk(qa)) => {
+                qa.input.insert(text);
+                true
+            }
             _ => false,
         }
     }
@@ -626,6 +641,15 @@ impl ClientShellState {
         }
 
         if self.route_worktree_overlay_key(key, outcome) {
+            return;
+        }
+        if self.route_usage_account_editor_key(key, outcome) {
+            return;
+        }
+        if self.route_quick_ask_key(key, outcome) {
+            return;
+        }
+        if self.route_harness_picker_key(key, outcome) {
             return;
         }
         if matches!(self.overlay, Some(ClientShellOverlay::Navigator(_))) {
@@ -1311,6 +1335,170 @@ impl ClientShellState {
                 detail: format!("{workspace_label}{machine_suffix} — {scope}"),
             },
         ));
+        true
+    }
+
+    pub(super) fn move_usage_restore_selection(&mut self, delta: isize) {
+        if let Some(ClientShellOverlay::UsageAccountEditor(ClientUsageAccountEditorOverlay {
+            mode: UsageAccountEditorMode::RestoreHidden { items, selected },
+            ..
+        })) = self.overlay.as_mut()
+        {
+            if !items.is_empty() {
+                *selected = (*selected as isize + delta)
+                    .clamp(0, items.len().saturating_sub(1) as isize)
+                    as usize;
+            }
+        }
+    }
+
+    pub(super) fn click_usage_account_editor_row(
+        &mut self,
+        index: usize,
+        outcome: &mut ClientShellInput,
+    ) {
+        let Some(ClientShellOverlay::UsageAccountEditor(editor)) = self.overlay.as_mut() else {
+            return;
+        };
+        match &mut editor.mode {
+            UsageAccountEditorMode::RestoreHidden { items, selected } => {
+                if index < items.len() {
+                    *selected = index;
+                    self.submit_usage_account_editor(outcome);
+                }
+            }
+            UsageAccountEditorMode::Add | UsageAccountEditorMode::Edit { .. } => {
+                if let Some(field) = index.checked_sub(100) {
+                    if field <= 2 {
+                        editor.focused_field = field;
+                        outcome.repaint = true;
+                    }
+                } else if let Some(preset) = super::usage_accounts::PROVIDER_PRESETS.get(index) {
+                    editor.provider = TextEditor::new(preset.id, false);
+                    editor.color = TextEditor::new(preset.color_hex, false);
+                    outcome.repaint = true;
+                }
+            }
+        }
+    }
+
+    pub(super) fn submit_usage_account_editor(&mut self, outcome: &mut ClientShellInput) {
+        let Some(ClientShellOverlay::UsageAccountEditor(editor)) = self.overlay.take() else {
+            return;
+        };
+        match editor.mode {
+            UsageAccountEditorMode::RestoreHidden { items, selected } => {
+                if let Some(key) = items.get(selected) {
+                    self.usage.unhide_account(key);
+                }
+            }
+            UsageAccountEditorMode::Add => {
+                let provider = editor.provider.trim();
+                if !provider.is_empty() {
+                    let tag = (!editor.tag.trim().is_empty()).then_some(editor.tag.trim());
+                    let color = (!editor.color.trim().is_empty()).then_some(editor.color.trim());
+                    self.usage.upsert_account(None, provider, tag, color, None);
+                }
+            }
+            UsageAccountEditorMode::Edit { original_key } => {
+                let provider = editor.provider.trim();
+                if !provider.is_empty() {
+                    let tag = (!editor.tag.trim().is_empty()).then_some(editor.tag.trim());
+                    let color = (!editor.color.trim().is_empty()).then_some(editor.color.trim());
+                    self.usage
+                        .upsert_account(Some(&original_key), provider, tag, color, None);
+                }
+            }
+        }
+        outcome.repaint = true;
+    }
+
+    fn route_usage_account_editor_key(
+        &mut self,
+        key: &crate::input::TerminalKey,
+        outcome: &mut ClientShellInput,
+    ) -> bool {
+        use crossterm::event::KeyModifiers;
+        let Some(ClientShellOverlay::UsageAccountEditor(editor)) = self.overlay.as_mut() else {
+            return false;
+        };
+        if matches!(editor.mode, UsageAccountEditorMode::RestoreHidden { .. }) {
+            match key.code {
+                KeyCode::Esc => {
+                    self.overlay = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => self.move_usage_restore_selection(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.move_usage_restore_selection(1),
+                KeyCode::Char('a') => {
+                    self.usage.unhide_all_accounts();
+                    self.overlay = None;
+                }
+                KeyCode::Enter => {
+                    self.submit_usage_account_editor(outcome);
+                    return true;
+                }
+                _ => return true,
+            }
+            outcome.repaint = true;
+            return true;
+        }
+
+        if key.code == KeyCode::Esc {
+            self.overlay = None;
+            outcome.repaint = true;
+            return true;
+        }
+        if key.code == KeyCode::Enter {
+            self.submit_usage_account_editor(outcome);
+            return true;
+        }
+        if key.code == KeyCode::Tab || key.code == KeyCode::Down {
+            editor.focused_field = (editor.focused_field + 1) % 3;
+            outcome.repaint = true;
+            return true;
+        }
+        if key.code == KeyCode::BackTab || key.code == KeyCode::Up {
+            editor.focused_field = (editor.focused_field + 2) % 3;
+            outcome.repaint = true;
+            return true;
+        }
+        if editor.focused_field == 0
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+        {
+            let presets = super::usage_accounts::PROVIDER_PRESETS;
+            let cur = presets
+                .iter()
+                .position(|p| p.id.eq_ignore_ascii_case(editor.provider.trim()))
+                .unwrap_or(0);
+            let next = if key.code == KeyCode::Right {
+                (cur + 1) % presets.len()
+            } else {
+                (cur + presets.len() - 1) % presets.len()
+            };
+            editor.provider = TextEditor::new(presets[next].id, false);
+            editor.color = TextEditor::new(presets[next].color_hex, false);
+            outcome.repaint = true;
+            return true;
+        }
+        let target = match editor.focused_field {
+            0 => &mut editor.provider,
+            1 => &mut editor.tag,
+            _ => &mut editor.color,
+        };
+        if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+            target.clear();
+            outcome.repaint = true;
+            return true;
+        }
+        if target.handle_key(key).is_some() {
+            if editor.focused_field == 0 {
+                if let Some(preset) = super::usage_accounts::preset_for(editor.provider.trim()) {
+                    editor.color = TextEditor::new(preset.color_hex, false);
+                }
+            }
+            outcome.repaint = true;
+        }
         true
     }
 }

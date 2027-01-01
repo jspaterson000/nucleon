@@ -110,6 +110,8 @@ pub(super) struct ShellHitMap {
     pub(super) sidebar_divider: Rect,
     pub(super) sidebar_section_divider: Rect,
     pub(super) sidebar_toggle: Rect,
+    pub(super) quick_ask_button: Rect,
+    pub(super) help_button: Rect,
     pub(super) new_workspace: Rect,
     pub(super) new_tab: Rect,
     pub(super) tab_scroll_left: Rect,
@@ -125,6 +127,7 @@ pub(super) struct ShellHitMap {
     pub(super) overlay_primary: Rect,
     pub(super) overlay_clear: Rect,
     pub(super) overlay_cancel: Rect,
+    pub(super) overlay_area: Rect,
     pub(super) navigator_popup: Rect,
     pub(super) navigator_search: Rect,
     pub(super) navigator_rows: Vec<(Rect, ClientNavigatorTarget)>,
@@ -139,6 +142,7 @@ pub(super) struct ShellHitMap {
     pub(super) settings_popup: Rect,
     pub(super) settings_tabs: Vec<(Rect, ClientSettingsSection)>,
     pub(super) settings_choices: Vec<(Rect, usize)>,
+    pub(super) usage_editor_rows: Vec<(Rect, usize)>,
     pub(super) product_announcement_scrollbar: Rect,
     pub(super) product_announcement_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(super) product_announcement_max_scroll: usize,
@@ -298,6 +302,9 @@ pub(super) enum ClientShellOverlayKind {
     ContextMenu,
     GlobalMenu,
     Settings,
+    UsageAccountEditor,
+    QuickAsk,
+    HarnessPicker,
 }
 
 #[derive(Debug)]
@@ -542,6 +549,7 @@ pub(super) enum ClientContextMenuAction {
     SwapWithFocusedPane,
     SplitRight,
     SplitDown,
+    SplitLaunchHarness,
     Zoom,
     ToggleRightClickPassthrough,
     ClosePane,
@@ -550,14 +558,51 @@ pub(super) enum ClientContextMenuAction {
     AgentClearNote,
     AgentMarkHandled,
     AgentRemoveWorktree,
+    AgentSplitSteer,
+    AgentSpawnWorker,
+    AgentSetOrchestrator,
+    AgentClearOrchestrator,
     AgentMoveNow,
     AgentMoveNext,
     AgentMoveLater,
     AgentClose,
+    UsageEditAccount,
+    UsageRemoveAccount,
+    UsageAddAccount,
+    UsageRestoreHidden,
+    UsageRefresh,
+    UsageOpenTelemetry,
+}
+
+#[derive(Debug)]
+pub(super) enum UsageAccountEditorMode {
+    Add,
+    Edit { original_key: String },
+    RestoreHidden { items: Vec<String>, selected: usize },
+}
+
+#[derive(Debug)]
+pub(super) struct ClientUsageAccountEditorOverlay {
+    pub(super) mode: UsageAccountEditorMode,
+    pub(super) provider: TextEditor,
+    pub(super) tag: TextEditor,
+    pub(super) color: TextEditor,
+    pub(super) focused_field: usize,
 }
 
 #[derive(Debug)]
 pub(super) enum ClientContextMenuTarget {
+    UsageAccount {
+        key: String,
+        provider: String,
+        tag: Option<String>,
+        color_hex: String,
+        is_custom: bool,
+        has_hidden: bool,
+    },
+    UsagePanel {
+        has_hidden: bool,
+    },
     Workspace {
         workspace_id: String,
         is_git: bool,
@@ -590,6 +635,7 @@ pub(super) enum ClientContextMenuTarget {
         state_change_seq: u64,
         /// (worktree, branch) whose PR has landed: offered for removal.
         retire: Option<(String, String)>,
+        is_orchestrator: bool,
     },
 }
 
@@ -638,6 +684,9 @@ pub(super) enum ClientShellOverlay {
     ContextMenu(ClientContextMenuOverlay),
     GlobalMenu(ClientGlobalMenuOverlay),
     Settings(ClientSettingsOverlay),
+    UsageAccountEditor(ClientUsageAccountEditorOverlay),
+    QuickAsk(super::quick_ask::ClientQuickAskOverlay),
+    HarnessPicker(super::harness_picker::ClientHarnessPickerOverlay),
 }
 
 impl ClientShellOverlay {
@@ -656,6 +705,9 @@ impl ClientShellOverlay {
             Self::ContextMenu(_) => ClientShellOverlayKind::ContextMenu,
             Self::GlobalMenu(_) => ClientShellOverlayKind::GlobalMenu,
             Self::Settings(_) => ClientShellOverlayKind::Settings,
+            Self::UsageAccountEditor(_) => ClientShellOverlayKind::UsageAccountEditor,
+            Self::QuickAsk(_) => ClientShellOverlayKind::QuickAsk,
+            Self::HarnessPicker(_) => ClientShellOverlayKind::HarnessPicker,
         }
     }
 }
@@ -718,6 +770,8 @@ pub(super) enum PendingEndpointKind {
         generation: u64,
         session_generation: u64,
     },
+    QuickAskPaneContext,
+    HarnessLaunch(Box<super::harness_picker::PendingHarnessLaunch>),
 }
 
 pub(super) struct PendingEndpointRequest {
@@ -1954,7 +2008,11 @@ impl ClientShellState {
     }
 
     pub(crate) fn timer_delay(&self, now: std::time::Instant) -> std::time::Duration {
-        let default = std::time::Duration::from_millis(100);
+        let default = if self.quick_ask_is_streaming() {
+            std::time::Duration::from_millis(30)
+        } else {
+            std::time::Duration::from_millis(100)
+        };
         self.selection_autoscroll_deadline
             .into_iter()
             .chain(self.selection_repaint_deadline)

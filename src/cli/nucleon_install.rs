@@ -1,8 +1,9 @@
-//! Files that Nucleonic installs around the binary: helpers, launcher, logo font,
-//! terminal profile and agent integrations.
+//! Files that Nucleon installs around the binary: helpers, launcher, logo font,
+//! terminal profile, `nucleon` skill, MCP wiring, ambient sibling hooks, and
+//! agent integrations.
 //!
 //! Everything is embedded in the binary, so replacing the binary and running
-//! `nucleonic setup --refresh` updates the whole installation.
+//! `nucleon setup --refresh` updates the whole installation.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,34 +13,35 @@ use crate::api::schema::IntegrationTarget;
 use crate::integration::IntegrationStatusKind;
 
 const HELPERS: &[(&str, &str)] = &[
+    ("nucleon-usage", include_str!("../../contrib/nucleon-usage")),
     (
-        "nucleonic-usage",
-        include_str!("../../contrib/nucleonic-usage"),
+        "nucleon-titles",
+        include_str!("../../contrib/nucleon-titles"),
+    ),
+    ("nucleon-name", include_str!("../../contrib/nucleon-name")),
+    (
+        "nucleon-telemetry",
+        include_str!("../../contrib/nucleon-telemetry"),
     ),
     (
-        "nucleonic-titles",
-        include_str!("../../contrib/nucleonic-titles"),
+        "nucleon-launch",
+        include_str!("../../contrib/nucleon-launch"),
     ),
     (
-        "nucleonic-name",
-        include_str!("../../contrib/nucleonic-name"),
+        "nucleon-metrics",
+        include_str!("../../contrib/nucleon-metrics"),
     ),
+    ("nucleon-mcp", include_str!("../../contrib/nucleon-mcp")),
     (
-        "nucleonic-telemetry",
-        include_str!("../../contrib/nucleonic-telemetry"),
-    ),
-    (
-        "nucleonic-launch",
-        include_str!("../../contrib/nucleonic-launch"),
-    ),
-    (
-        "nucleonic-metrics",
-        include_str!("../../contrib/nucleonic-metrics"),
+        "nucleon-pane-context",
+        include_str!("../../contrib/nucleon-pane-context"),
     ),
 ];
+const NUCLEON_SKILL: &str = include_str!("../../contrib/skills/nucleon/SKILL.md");
 const LAUNCH_SCRIPT: &str = include_str!("../../contrib/launch.sh");
 const ICON_FONT: &[u8] = include_bytes!("../../assets/fonts/NucleonicIcons-Regular.ttf");
 const ICON_FONT_FILE: &str = "NucleonicIcons-Regular.ttf";
+// Matches the embedded TrueType family name inside NucleonicIcons-Regular.ttf.
 const GHOSTTY_MAP: &str = "font-codepoint-map = U+F5002-U+F5005=Nucleonic Icons";
 
 /// User-level locations, resolved from one home directory so tests can use a temporary one.
@@ -64,11 +66,15 @@ impl InstallPaths {
     }
 
     pub(super) fn wrapper(&self) -> PathBuf {
+        self.bin_dir().join("nucleon")
+    }
+
+    fn legacy_wrapper(&self) -> PathBuf {
         self.bin_dir().join("nucleonic")
     }
 
     fn launch_script(&self) -> PathBuf {
-        self.home.join(".local/lib/nucleonic/launch.sh")
+        self.home.join(".local/lib/nucleon/launch.sh")
     }
 
     fn font_dir(&self) -> PathBuf {
@@ -84,6 +90,11 @@ impl InstallPaths {
     }
 
     fn iterm_profile(&self) -> PathBuf {
+        self.iterm_support_dir()
+            .join("DynamicProfiles/nucleon.json")
+    }
+
+    fn legacy_iterm_profile(&self) -> PathBuf {
         self.iterm_support_dir()
             .join("DynamicProfiles/nucleonic.json")
     }
@@ -156,6 +167,51 @@ fn install_helpers(paths: &InstallPaths) -> io::Result<String> {
     ))
 }
 
+fn install_skill(paths: &InstallPaths) -> io::Result<String> {
+    let mut targets = vec![paths.home.join(".agents/skills/nucleon/SKILL.md")];
+    for (root, rel) in [
+        (".claude", ".claude/skills/nucleon/SKILL.md"),
+        (".codex", ".codex/skills/nucleon/SKILL.md"),
+        (".gemini", ".gemini/config/skills/nucleon/SKILL.md"),
+    ] {
+        if paths.home.join(root).is_dir() {
+            targets.push(paths.home.join(rel));
+        }
+    }
+    for path in &targets {
+        write_atomic(path, NUCLEON_SKILL.as_bytes(), 0o644)?;
+    }
+    Ok(format!("nucleon skill in {} location(s)", targets.len()))
+}
+
+fn wire_harness_mcp_and_hooks(paths: &InstallPaths) -> io::Result<String> {
+    let mcp = paths.bin_dir().join("nucleon-mcp");
+    if !mcp.is_file() {
+        return Ok("skipped (nucleon-mcp missing)".into());
+    }
+    let output = Command::new("python3")
+        .arg(&mcp)
+        .args(["--install-all", "--home"])
+        .arg(&paths.home)
+        .stdin(Stdio::null())
+        .output()?;
+    if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok(if text.is_empty() {
+            "MCP & ambient sibling hooks wired".into()
+        } else {
+            text
+        })
+    } else {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Err(io::Error::other(if err.is_empty() {
+            "nucleon-mcp --install-all failed".into()
+        } else {
+            err
+        }))
+    }
+}
+
 fn install_font(paths: &InstallPaths) -> io::Result<String> {
     let path = paths.font_dir().join(ICON_FONT_FILE);
     if std::fs::read(&path).is_ok_and(|current| current == ICON_FONT) {
@@ -163,7 +219,6 @@ fn install_font(paths: &InstallPaths) -> io::Result<String> {
     }
     write_atomic(&path, ICON_FONT, 0o644)?;
     if !cfg!(target_os = "macos") {
-        // Best effort: most desktops also notice new fonts without this.
         let _ = Command::new("fc-cache")
             .arg(paths.font_dir())
             .stdout(Stdio::null())
@@ -173,35 +228,63 @@ fn install_font(paths: &InstallPaths) -> io::Result<String> {
     Ok("logo font installed".into())
 }
 
-/// Script for `~/.local/bin/nucleonic`. `settings` holds the `export` lines chosen in setup.
+/// Script for `~/.local/bin/nucleon`. `settings` holds the `export` lines chosen in setup.
 pub(super) fn render_wrapper(settings: &str, quoted_binary: &str) -> String {
     format!(
         "#!/bin/sh\n\
-         # Nucleonic launcher (generated by `nucleonic setup`).\n\
-         # Put personal settings in ~/.config/nucleonic/env. Updates keep that file.\n\
+         # Nucleon launcher (generated by `nucleon setup`).\n\
+         # Put personal settings in ~/.config/nucleon/env. Updates keep that file.\n\
          {settings}\
-         if [ -r \"$HOME/.local/lib/nucleonic/launch.sh\" ]; then\n  \
-         . \"$HOME/.local/lib/nucleonic/launch.sh\"\n\
+         if [ -r \"$HOME/.local/lib/nucleon/launch.sh\" ]; then\n  \
+         . \"$HOME/.local/lib/nucleon/launch.sh\"\n\
          fi\n\
          exec {quoted_binary} \"$@\"\n"
     )
 }
 
-/// Move a launcher from before `launch.sh` to the current form, keeping its settings.
+/// Install a thin compatibility shim at `~/.local/bin/nucleonic` forwarding to `nucleon`,
+/// without clobbering a user-written custom script.
+pub(super) fn install_compat_shim(paths: &InstallPaths) -> io::Result<()> {
+    let legacy = paths.legacy_wrapper();
+    let shim = "#!/bin/sh\n# Nucleon compatibility shim (generated by `nucleon setup`).\nexec \"$HOME/.local/bin/nucleon\" \"$@\"\n";
+    if let Ok(current) = std::fs::read_to_string(&legacy) {
+        if !current.contains("generated by `nucleon")
+            && !current.contains("generated by `nucleonic")
+        {
+            return Ok(());
+        }
+    }
+    write_atomic(&legacy, shim.as_bytes(), 0o755)
+}
+
+/// Move a launcher from before `launch.sh` or from legacy `nucleonic` to `nucleon`,
+/// keeping its `export` settings.
 fn migrate_wrapper(paths: &InstallPaths) -> io::Result<()> {
     let path = paths.wrapper();
-    let Ok(current) = std::fs::read_to_string(&path) else {
+    let legacy = paths.legacy_wrapper();
+    let source = if path.is_file() {
+        path.clone()
+    } else if legacy.is_file() {
+        legacy
+    } else {
         return Ok(());
     };
-    if current.contains("nucleonic/launch.sh")
-        || !current.contains("generated by `nucleonic setup`")
-    {
+    let Ok(current) = std::fs::read_to_string(&source) else {
+        return Ok(());
+    };
+    let is_generated = current.contains("generated by `nucleon setup`")
+        || current.contains("generated by `nucleonic setup`");
+    if !is_generated {
+        return Ok(());
+    }
+    if source == path && current.contains("nucleon/launch.sh") {
+        let _ = install_compat_shim(paths);
         return Ok(());
     }
     let settings: String = current
         .lines()
         .filter(|line| line.starts_with("export "))
-        .map(|line| format!("{line}\n"))
+        .map(|line| format!("{}\n", line.replace("NUCLEONIC_", "NUCLEON_")))
         .collect();
     let Some(binary) = current
         .lines()
@@ -209,10 +292,12 @@ fn migrate_wrapper(paths: &InstallPaths) -> io::Result<()> {
     else {
         return Ok(());
     };
-    write_atomic(&path, render_wrapper(&settings, binary).as_bytes(), 0o755)
+    write_atomic(&path, render_wrapper(&settings, binary).as_bytes(), 0o755)?;
+    let _ = install_compat_shim(paths);
+    Ok(())
 }
 
-/// iTerm key bindings that send Command shortcuts as the Alt sequences Nucleonic listens for.
+/// iTerm key bindings that send Command shortcuts as the Alt sequences Nucleon listens for.
 fn iterm_keyboard_map() -> serde_json::Value {
     const COMMAND: u32 = 0x10_0000;
     const SHIFT: u32 = 0x2_0000;
@@ -232,12 +317,10 @@ fn iterm_keyboard_map() -> serde_json::Value {
     for key in "DLU".chars() {
         bind(key as u32, COMMAND | SHIFT, &key.to_string());
     }
-    // Alt+backslash in CSI-u form: a plain `Esc \` is the string terminator.
     bind('\\' as u32, COMMAND, "[92;3u");
     bind('b' as u32, COMMAND, "[92;3u");
     bind(0xf700, COMMAND | NUMPAD, "[1;3A");
     bind(0xf701, COMMAND | NUMPAD, "[1;3B");
-    // Option keys that iTerm does not send as a clear Alt sequence.
     bind(0xf700, OPTION | NUMPAD, "[1;3A");
     bind(0xf701, OPTION | NUMPAD, "[1;3B");
     bind('\\' as u32, OPTION, "[92;3u");
@@ -248,15 +331,14 @@ fn iterm_keyboard_map() -> serde_json::Value {
 }
 
 fn iterm_profile_json(wrapper: &Path, shell: &str, parent_guid: Option<&str>) -> serde_json::Value {
-    // iTerm stores its font exceptions as a JSON string inside the profile.
     let fonts = serde_json::json!({
         "version": 1,
         "entries": [{ "start": 0xF5002, "count": 4, "fontName": "NucleonicIcons-Regular" }],
     })
     .to_string();
     let mut profile = serde_json::json!({
-        "Name": "Nucleonic",
-        "Guid": "nucleonic-profile",
+        "Name": "Nucleon",
+        "Guid": "nucleon-profile",
         "Custom Command": "Yes",
         "Command": format!("{shell} -lic '{}'", wrapper.display()),
         "Special Font Config": fonts,
@@ -276,7 +358,11 @@ fn iterm_default_profile_guid() -> Option<String> {
         .output()
         .ok()?;
     let guid = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    (output.status.success() && !guid.is_empty() && guid != "nucleonic-profile").then_some(guid)
+    (output.status.success()
+        && !guid.is_empty()
+        && guid != "nucleon-profile"
+        && guid != "nucleonic-profile")
+        .then_some(guid)
 }
 
 /// Let iTerm pass right-clicks to applications that use the mouse, unless the user already chose.
@@ -300,9 +386,9 @@ fn pass_right_clicks_to_apps() {
 fn install_iterm_profile(paths: &InstallPaths, parent_guid: Option<&str>) -> io::Result<String> {
     let path = paths.iterm_profile();
     let existing: Option<serde_json::Value> = std::fs::read(&path)
+        .or_else(|_| std::fs::read(paths.legacy_iterm_profile()))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    // Keep the parent from the first install, so a refresh does not change the look.
     let parent = existing
         .as_ref()
         .and_then(|json| json["Profiles"][0]["Dynamic Profile Parent GUID"].as_str())
@@ -312,11 +398,11 @@ fn install_iterm_profile(paths: &InstallPaths, parent_guid: Option<&str>) -> io:
         .filter(|shell| shell.ends_with("/zsh") || shell.ends_with("/bash"))
         .unwrap_or_else(|| "/bin/zsh".into());
     let profile = iterm_profile_json(&paths.wrapper(), &shell, parent);
-    if existing.as_ref() != Some(&profile) {
+    if existing.as_ref() != Some(&profile) || !path.is_file() {
         let text = serde_json::to_string_pretty(&profile).map_err(io::Error::other)?;
         write_atomic(&path, text.as_bytes(), 0o644)?;
     }
-    Ok("run nucleonic, choose Always Allow, then start it again for logos and shortcuts".into())
+    Ok("run nucleon, choose Always Allow, then start it again for logos and shortcuts".into())
 }
 
 fn map_ghostty_font(paths: &InstallPaths, backup: impl Fn(&Path) -> PathBuf) -> io::Result<String> {
@@ -342,10 +428,9 @@ fn map_ghostty_font(paths: &InstallPaths, backup: impl Fn(&Path) -> PathBuf) -> 
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str("\n# Provider logos for Nucleonic\n");
+    text.push_str("\n# Provider logos for Nucleon\n");
     text.push_str(GHOSTTY_MAP);
     text.push('\n');
-    // Follow a symlink so a dotfiles repository keeps its link.
     let target = std::fs::canonicalize(&path).unwrap_or(path);
     write_atomic(&target, text.as_bytes(), 0o644)?;
     Ok("logos added to the Ghostty config (restart Ghostty)".into())
@@ -381,6 +466,8 @@ pub(super) fn install_all(
 ) -> Vec<StepReport> {
     let mut steps = vec![
         StepReport::new("helpers", install_helpers(paths)),
+        StepReport::new("skill", install_skill(paths)),
+        StepReport::new("harnesses", wire_harness_mcp_and_hooks(paths)),
         StepReport::new("logos", install_font(paths)),
     ];
     if paths.iterm_support_dir().is_dir() {
@@ -409,13 +496,15 @@ pub(super) fn install_all(
 pub(super) fn refresh(paths: &InstallPaths) -> Vec<StepReport> {
     let mut steps = vec![
         StepReport::new("helpers", install_helpers(paths)),
+        StepReport::new("skill", install_skill(paths)),
+        StepReport::new("harnesses", wire_harness_mcp_and_hooks(paths)),
         StepReport::new("logos", install_font(paths)),
         StepReport::new(
             "launcher",
             migrate_wrapper(paths).map(|()| "up to date".to_owned()),
         ),
     ];
-    if paths.iterm_profile().is_file() {
+    if paths.iterm_profile().is_file() || paths.legacy_iterm_profile().is_file() {
         steps.push(StepReport::new("iTerm", install_iterm_profile(paths, None)));
     }
     for status in crate::integration::installed_integration_statuses() {
@@ -440,17 +529,18 @@ mod tests {
 
     fn temp_home(name: &str) -> InstallPaths {
         let home =
-            std::env::temp_dir().join(format!("nucleonic-install-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("nucleon-install-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         InstallPaths::new(home)
     }
 
     #[test]
-    fn helpers_and_font_install_from_the_binary() {
+    fn helpers_skill_and_font_install_from_the_binary() {
         use std::os::unix::fs::PermissionsExt;
         let paths = temp_home("helpers");
         install_helpers(&paths).unwrap();
+        install_skill(&paths).unwrap();
         install_font(&paths).unwrap();
         for (name, content) in HELPERS {
             let path = paths.bin_dir().join(name);
@@ -460,6 +550,10 @@ mod tests {
         }
         assert!(paths.launch_script().is_file());
         assert_eq!(
+            std::fs::read_to_string(paths.home.join(".agents/skills/nucleon/SKILL.md")).unwrap(),
+            NUCLEON_SKILL
+        );
+        assert_eq!(
             std::fs::read(paths.font_dir().join(ICON_FONT_FILE)).unwrap(),
             ICON_FONT
         );
@@ -467,19 +561,21 @@ mod tests {
     }
 
     #[test]
-    fn old_launcher_moves_to_launch_script_and_keeps_settings() {
+    fn old_nucleonic_launcher_migrates_to_nucleon_with_compat_shim() {
         let paths = temp_home("wrapper");
         std::fs::create_dir_all(paths.bin_dir()).unwrap();
         std::fs::write(
-            paths.wrapper(),
+            paths.legacy_wrapper(),
             "#!/bin/sh\n# Nucleonic launcher wrapper (generated by `nucleonic setup`)\nexport NUCLEONIC_AGENT_FIRST_SIDEBAR=1\nif true; then\n  export X=1\nfi\nexec '/a b/herdr' \"$@\"\n",
         )
         .unwrap();
         migrate_wrapper(&paths).unwrap();
         let text = std::fs::read_to_string(paths.wrapper()).unwrap();
-        assert!(text.contains("export NUCLEONIC_AGENT_FIRST_SIDEBAR=1\n"));
-        assert!(text.contains("nucleonic/launch.sh"));
+        assert!(text.contains("export NUCLEON_AGENT_FIRST_SIDEBAR=1\n"));
+        assert!(text.contains("nucleon/launch.sh"));
         assert!(text.contains("exec '/a b/herdr' \"$@\"\n"));
+        let shim = std::fs::read_to_string(paths.legacy_wrapper()).unwrap();
+        assert!(shim.contains("exec \"$HOME/.local/bin/nucleon\" \"$@\""));
         migrate_wrapper(&paths).unwrap();
         assert_eq!(std::fs::read_to_string(paths.wrapper()).unwrap(), text);
 
@@ -500,7 +596,7 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(paths.iterm_profile()).unwrap()).unwrap();
         let profile = &json["Profiles"][0];
-        assert_eq!(profile["Name"], "Nucleonic");
+        assert_eq!(profile["Name"], "Nucleon");
         assert_eq!(profile["Dynamic Profile Parent GUID"], "first");
         assert_eq!(profile["Keyboard Map"]["0x6e-0x100000"]["Text"], "n");
         assert_eq!(profile["Keyboard Map"]["0xf700-0x280000"]["Text"], "[1;3A");

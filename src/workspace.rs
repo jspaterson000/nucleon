@@ -806,6 +806,27 @@ impl Workspace {
         let tab_idx = self.find_tab_index_for_pane(pane_id)?;
         let pane_number = self.next_public_pane_number;
         let tab_number = self.tabs[tab_idx].number;
+        let mut extra_env = extra_env;
+        if let Some(origin_number) = self.public_pane_number(pane_id) {
+            if !extra_env
+                .iter()
+                .any(|(k, _)| k == "HERDR_SPLIT_ORIGIN_PANE_ID")
+            {
+                extra_env.push((
+                    "HERDR_SPLIT_ORIGIN_PANE_ID".to_owned(),
+                    public_pane_id_for_number(&self.id, origin_number),
+                ));
+            }
+            if !extra_env.iter().any(|(k, _)| k == "HERDR_SPLIT_DIRECTION") {
+                extra_env.push((
+                    "HERDR_SPLIT_DIRECTION".to_owned(),
+                    match direction {
+                        Direction::Horizontal => "right".to_owned(),
+                        Direction::Vertical => "down".to_owned(),
+                    },
+                ));
+            }
+        }
         let launch_env = self.launch_env_for_new_pane(tab_number, pane_number, extra_env);
         let tab = &mut self.tabs[tab_idx];
         let new_pane = match if let Some(argv) = argv {

@@ -539,7 +539,9 @@ impl ClientShellState {
                 | PendingEndpointKind::PaneLinkActivate { .. }
                 | PendingEndpointKind::PaneLinkResolve { .. }
                 | PendingEndpointKind::CopyMotion { .. }
-                | PendingEndpointKind::CopySearch { .. },
+                | PendingEndpointKind::CopySearch { .. }
+                | PendingEndpointKind::QuickAskPaneContext
+                | PendingEndpointKind::HarnessLaunch(_),
                 Err(_),
             ) => true,
         }

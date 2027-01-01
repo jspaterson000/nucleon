@@ -1,0 +1,872 @@
+//! Floating Harness Picker for Split-Screen Sibling Steering and Multi-Harness Orchestration.
+//!
+//! Triggered via `Alt+Shift+S`, `prefix+S`, pane right-click ("Split & launch harness…"),
+//! or agent right-click ("Split & steer…" / "Spawn worker…").
+use super::render::{display_width, put_text};
+use super::*;
+use ratatui::style::Color;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HarnessPlacement {
+    SplitRight,
+    SplitDown,
+    NewWorkspace,
+}
+
+impl HarnessPlacement {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::SplitRight => "Split Right",
+            Self::SplitDown => "Split Down",
+            Self::NewWorkspace => "New Workspace",
+        }
+    }
+
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::SplitRight => Self::SplitDown,
+            Self::SplitDown => Self::NewWorkspace,
+            Self::NewWorkspace => Self::SplitRight,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HarnessPairMode {
+    SteerSibling,
+    OrchestratorWorker,
+    Independent,
+}
+
+impl HarnessPairMode {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::SteerSibling => "Steer sibling",
+            Self::OrchestratorWorker => "Spawn worker",
+            Self::Independent => "Independent",
+        }
+    }
+
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::SteerSibling => Self::OrchestratorWorker,
+            Self::OrchestratorWorker => Self::Independent,
+            Self::Independent => Self::SteerSibling,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HarnessChoice {
+    pub(super) id: &'static str,
+    pub(super) icon: &'static str,
+    pub(super) label: &'static str,
+    pub(super) detail: &'static str,
+    pub(super) command: &'static str,
+    pub(super) brand: Option<&'static str>,
+    pub(super) model: Option<&'static str>,
+    pub(super) rgb: (u8, u8, u8),
+    pub(super) check_privacy_policy: bool,
+    pub(super) hide_when_missing: bool,
+}
+
+pub(super) const HARNESS_CHOICES: &[HarnessChoice] = &[
+    HarnessChoice {
+        id: "agy",
+        icon: "✦",
+        label: "Antigravity",
+        detail: "agy · Google Gemini / Antigravity CLI",
+        command: "agy",
+        brand: Some("agy"),
+        model: None,
+        rgb: (92, 158, 255),
+        check_privacy_policy: false,
+        hide_when_missing: false,
+    },
+    HarnessChoice {
+        id: "codex",
+        icon: "◇",
+        label: "Codex",
+        detail: "codex · OpenAI Codex CLI",
+        command: "codex",
+        brand: Some("codex"),
+        model: None,
+        rgb: (242, 242, 240),
+        check_privacy_policy: false,
+        hide_when_missing: false,
+    },
+    HarnessChoice {
+        id: "opencode-deepseek",
+        icon: "◉",
+        label: "OpenCode · DeepSeek Flash",
+        detail: "opencode · DeepSeek Flash (policy-checked)",
+        command: "opencode",
+        brand: Some("deepseek"),
+        model: Some("flash"),
+        rgb: (77, 107, 254),
+        check_privacy_policy: true,
+        hide_when_missing: false,
+    },
+    HarnessChoice {
+        id: "near-repl",
+        icon: "◈",
+        label: "NEAR · KVM REPL",
+        detail: "near · isolated KVM microVM REPL",
+        command: "near",
+        brand: Some("near-vm"),
+        model: Some("near·vm"),
+        rgb: (127, 181, 181),
+        check_privacy_policy: true,
+        hide_when_missing: true,
+    },
+    HarnessChoice {
+        id: "dsh",
+        icon: "◉",
+        label: "DeepSeek CLI (dsh)",
+        detail: "dsh · first-party DeepSeek Harness CLI",
+        command: "dsh",
+        brand: Some("deepseek"),
+        model: Some("dsh"),
+        rgb: (77, 107, 254),
+        check_privacy_policy: true,
+        hide_when_missing: true,
+    },
+    HarnessChoice {
+        id: "claude",
+        icon: "◆",
+        label: "Claude Code",
+        detail: "claude · Anthropic Claude Code CLI",
+        command: "claude",
+        brand: Some("claude"),
+        model: None,
+        rgb: (218, 119, 86),
+        check_privacy_policy: false,
+        hide_when_missing: false,
+    },
+    HarnessChoice {
+        id: "shell",
+        icon: "$",
+        label: "Plain Shell",
+        detail: "Interactive shell with sibling env injected",
+        command: "",
+        brand: None,
+        model: None,
+        rgb: (176, 176, 174),
+        check_privacy_policy: false,
+        hide_when_missing: false,
+    },
+];
+
+#[derive(Debug)]
+pub(super) struct ClientHarnessPickerOverlay {
+    pub(super) origin_pane_id: String,
+    pub(super) origin_workspace_id: String,
+    pub(super) origin_agent: Option<String>,
+    pub(super) origin_cwd: Option<String>,
+    pub(super) placement: HarnessPlacement,
+    pub(super) mode: HarnessPairMode,
+    pub(super) choices: Vec<HarnessChoice>,
+    pub(super) available: Vec<bool>,
+    pub(super) selected: usize,
+    pub(super) error: Option<String>,
+}
+
+fn command_is_available(command: &str) -> bool {
+    if command.is_empty() || cfg!(test) {
+        return true;
+    }
+    let path_var = std::env::var_os("PATH");
+    if let Some(paths) = path_var.as_ref() {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(command);
+            if candidate.is_file() {
+                return true;
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        for extra in [home.join(".local/bin"), home.join(".opencode/bin")] {
+            if extra.join(command).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingHarnessLaunch {
+    pub(super) origin_pane_id: String,
+    pub(super) origin_agent: Option<String>,
+    pub(super) choice: HarnessChoice,
+    pub(super) mode: HarnessPairMode,
+}
+
+fn sanitize_shell_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+        .collect()
+}
+
+fn build_launch_shell_command(launch: &PendingHarnessLaunch) -> String {
+    let mut parts = Vec::new();
+    let safe_origin = sanitize_shell_token(&launch.origin_pane_id);
+    if launch.mode == HarnessPairMode::SteerSibling {
+        parts.push(format!(
+            "export NUCLEON_PEER_ROLE=driver NUCLEON_PEER_TARGET='{safe_origin}'"
+        ));
+    } else if launch.mode == HarnessPairMode::OrchestratorWorker {
+        parts.push(format!(
+            "export NUCLEON_ORCH_ROLE=worker NUCLEON_ORCH_PARENT='{safe_origin}'"
+        ));
+    }
+    let origin_agent = sanitize_shell_token(launch.origin_agent.as_deref().unwrap_or("session"));
+    let banner = match launch.mode {
+        HarnessPairMode::SteerSibling => format!(
+            "printf '\\033[2m⇄ paired with sibling {safe_origin} ({origin_agent}) · nucleon MCP & ambient sibling context active\\033[0m\\n'"
+        ),
+        HarnessPairMode::OrchestratorWorker => format!(
+            "printf '\\033[2m◎ worker for orchestrator {safe_origin} ({origin_agent}) · report via nucleon MCP `orch_report_result`\\033[0m\\n'"
+        ),
+        HarnessPairMode::Independent => String::new(),
+    };
+    if !banner.is_empty() {
+        parts.push(banner);
+    }
+    if !launch.choice.command.is_empty() {
+        parts.push(launch.choice.command.to_owned());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{}\r", parts.join(" && "))
+    }
+}
+
+impl ClientShellState {
+    pub(super) fn open_harness_picker(
+        &mut self,
+        pane_id: Option<String>,
+        placement: HarnessPlacement,
+        mode: HarnessPairMode,
+    ) {
+        let Some(snapshot) = self.snapshot.as_deref() else {
+            return;
+        };
+        let Some(origin_pane_id) = pane_id.or_else(|| snapshot.focused_pane_id.clone()) else {
+            return;
+        };
+        let Some(pane) = snapshot.panes.iter().find(|p| p.pane_id == origin_pane_id) else {
+            return;
+        };
+        let origin_agent = snapshot
+            .agents
+            .iter()
+            .find(|a| a.pane_id == origin_pane_id)
+            .and_then(|a| a.agent.clone());
+        let origin_cwd = pane
+            .foreground_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| pane.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_owned);
+        let mut choices = Vec::new();
+        let mut available = Vec::new();
+        for &choice in HARNESS_CHOICES {
+            let installed = command_is_available(choice.command);
+            if choice.hide_when_missing && !installed {
+                continue;
+            }
+            choices.push(choice);
+            available.push(installed);
+        }
+        let selected = available.iter().position(|ok| *ok).unwrap_or(0);
+        self.overlay = Some(ClientShellOverlay::HarnessPicker(
+            ClientHarnessPickerOverlay {
+                origin_pane_id,
+                origin_workspace_id: pane.workspace_id.clone(),
+                origin_agent,
+                origin_cwd,
+                placement,
+                mode,
+                choices,
+                available,
+                selected,
+                error: None,
+            },
+        ));
+    }
+
+    pub(super) fn toggle_orchestrator_role(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        pane_id: &str,
+        enable: bool,
+        outcome: &mut ClientShellInput,
+    ) {
+        let mut tokens = HashMap::new();
+        if enable {
+            tokens.insert("orch_role".to_owned(), Some("orchestrator".to_owned()));
+            tokens.insert("orch_id".to_owned(), Some(pane_id.to_owned()));
+            tokens.insert("orch_parent".to_owned(), None);
+        } else {
+            tokens.insert("orch_role".to_owned(), None);
+            tokens.insert("orch_id".to_owned(), None);
+            tokens.insert("orch_parent".to_owned(), None);
+            tokens.insert("orch_task".to_owned(), None);
+            tokens.insert("orch_state".to_owned(), None);
+        }
+        self.push_method_for_endpoint(
+            endpoint_id,
+            crate::api::schema::Method::PaneReportMetadata(
+                crate::api::schema::PaneReportMetadataParams {
+                    pane_id: pane_id.to_owned(),
+                    source: "nucleon-orch".to_owned(),
+                    agent: None,
+                    applies_to_source: None,
+                    title: None,
+                    display_agent: None,
+                    state_labels: HashMap::new(),
+                    tokens,
+                    clear_title: false,
+                    clear_display_agent: false,
+                    clear_state_labels: false,
+                    seq: None,
+                    ttl_ms: None,
+                },
+            ),
+            outcome,
+        );
+    }
+
+    pub(super) fn submit_harness_picker(&mut self, outcome: &mut ClientShellInput) {
+        let Some(ClientShellOverlay::HarnessPicker(mut picker)) = self.overlay.take() else {
+            return;
+        };
+        let Some(&choice) = picker.choices.get(picker.selected) else {
+            return;
+        };
+        if !picker
+            .available
+            .get(picker.selected)
+            .copied()
+            .unwrap_or(true)
+        {
+            picker.error = Some(format!(
+                "Not installed: `{}` was not found on PATH",
+                choice.command
+            ));
+            self.overlay = Some(ClientShellOverlay::HarnessPicker(picker));
+            outcome.repaint = true;
+            return;
+        }
+        if choice.check_privacy_policy
+            && super::quick_ask::is_restricted_or_unknown_cwd(picker.origin_cwd.as_deref())
+        {
+            picker.error = Some(format!(
+                "Blocked: {} is restricted in this workspace by privacy policy",
+                choice.label
+            ));
+            self.overlay = Some(ClientShellOverlay::HarnessPicker(picker));
+            outcome.repaint = true;
+            return;
+        }
+
+        let mut env = HashMap::new();
+        env.insert(
+            "HERDR_SPLIT_ORIGIN_PANE_ID".to_owned(),
+            picker.origin_pane_id.clone(),
+        );
+        match picker.mode {
+            HarnessPairMode::SteerSibling => {
+                env.insert("NUCLEON_PEER_ROLE".to_owned(), "driver".to_owned());
+                env.insert(
+                    "NUCLEON_PEER_TARGET".to_owned(),
+                    picker.origin_pane_id.clone(),
+                );
+            }
+            HarnessPairMode::OrchestratorWorker => {
+                env.insert("NUCLEON_ORCH_ROLE".to_owned(), "worker".to_owned());
+                env.insert(
+                    "NUCLEON_ORCH_PARENT".to_owned(),
+                    picker.origin_pane_id.clone(),
+                );
+                env.insert("NUCLEON_ORCH_ID".to_owned(), picker.origin_pane_id.clone());
+            }
+            HarnessPairMode::Independent => {}
+        }
+
+        let pending = PendingHarnessLaunch {
+            origin_pane_id: picker.origin_pane_id.clone(),
+            origin_agent: picker.origin_agent.clone(),
+            choice,
+            mode: picker.mode,
+        };
+
+        let method = match picker.placement {
+            HarnessPlacement::SplitRight | HarnessPlacement::SplitDown => {
+                crate::api::schema::Method::PaneSplit(crate::api::schema::PaneSplitParams {
+                    workspace_id: Some(picker.origin_workspace_id),
+                    target_pane_id: Some(picker.origin_pane_id),
+                    direction: if picker.placement == HarnessPlacement::SplitRight {
+                        crate::api::schema::SplitDirection::Right
+                    } else {
+                        crate::api::schema::SplitDirection::Down
+                    },
+                    ratio: None,
+                    cwd: picker.origin_cwd,
+                    focus: true,
+                    right_click: Default::default(),
+                    env,
+                })
+            }
+            HarnessPlacement::NewWorkspace => crate::api::schema::Method::WorkspaceCreate(
+                crate::api::schema::WorkspaceCreateParams {
+                    source_workspace_id: Some(picker.origin_workspace_id),
+                    cwd: picker.origin_cwd,
+                    focus: true,
+                    label: None,
+                    env,
+                },
+            ),
+        };
+
+        self.push_endpoint_method_with_kind(
+            method,
+            PendingEndpointKind::HarnessLaunch(Box::new(pending)),
+            outcome,
+        );
+        outcome.repaint = true;
+    }
+
+    pub(super) fn complete_harness_launch(
+        &mut self,
+        launch: PendingHarnessLaunch,
+        result: Result<crate::api::schema::ResponseResult, ClientShellEndpointError>,
+    ) -> (bool, Vec<ClientShellAction>) {
+        let new_pane_id = match result {
+            Ok(crate::api::schema::ResponseResult::PaneInfo { pane }) => pane.pane_id,
+            Ok(crate::api::schema::ResponseResult::WorkspaceCreated { root_pane, .. }) => {
+                root_pane.pane_id
+            }
+            _ => return (true, Vec::new()),
+        };
+
+        let mut outcome = ClientShellInput::default();
+        let mut tokens = HashMap::new();
+        if let Some(brand) = launch.choice.brand {
+            tokens.insert("agent_brand".to_owned(), Some(brand.to_owned()));
+        }
+        if let Some(model) = launch.choice.model {
+            tokens.insert("model".to_owned(), Some(model.to_owned()));
+        }
+        match launch.mode {
+            HarnessPairMode::SteerSibling => {
+                tokens.insert("peer_role".to_owned(), Some("driver".to_owned()));
+                tokens.insert(
+                    "peer_target".to_owned(),
+                    Some(launch.origin_pane_id.clone()),
+                );
+            }
+            HarnessPairMode::OrchestratorWorker => {
+                tokens.insert("orch_role".to_owned(), Some("worker".to_owned()));
+                tokens.insert("orch_id".to_owned(), Some(launch.origin_pane_id.clone()));
+                tokens.insert(
+                    "orch_parent".to_owned(),
+                    Some(launch.origin_pane_id.clone()),
+                );
+                tokens.insert("orch_state".to_owned(), Some("delegated".to_owned()));
+                let active_ep = self.active_endpoint_id.clone();
+                self.toggle_orchestrator_role(
+                    &active_ep,
+                    &launch.origin_pane_id,
+                    true,
+                    &mut outcome,
+                );
+            }
+            HarnessPairMode::Independent => {}
+        }
+        if !tokens.is_empty() {
+            self.push_endpoint_method(
+                crate::api::schema::Method::PaneReportMetadata(
+                    crate::api::schema::PaneReportMetadataParams {
+                        pane_id: new_pane_id.clone(),
+                        source: "nucleon-orch".to_owned(),
+                        agent: None,
+                        applies_to_source: None,
+                        title: None,
+                        display_agent: None,
+                        state_labels: HashMap::new(),
+                        tokens,
+                        clear_title: false,
+                        clear_display_agent: false,
+                        clear_state_labels: false,
+                        seq: None,
+                        ttl_ms: None,
+                    },
+                ),
+                &mut outcome,
+            );
+        }
+
+        let cmd_text = build_launch_shell_command(&launch);
+        if !cmd_text.is_empty() {
+            self.push_endpoint_method(
+                crate::api::schema::Method::PaneSendText(crate::api::schema::PaneSendTextParams {
+                    pane_id: new_pane_id,
+                    text: cmd_text,
+                }),
+                &mut outcome,
+            );
+        }
+        (true, outcome.actions)
+    }
+
+    pub(super) fn route_harness_picker_key(
+        &mut self,
+        key: &crate::input::TerminalKey,
+        outcome: &mut ClientShellInput,
+    ) -> bool {
+        let Some(ClientShellOverlay::HarnessPicker(picker)) = self.overlay.as_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.overlay = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                picker.selected = picker.selected.saturating_sub(1);
+                picker.error = None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                picker.selected = (picker.selected + 1).min(picker.choices.len().saturating_sub(1));
+                picker.error = None;
+            }
+            KeyCode::Tab => {
+                picker.placement = picker.placement.next();
+            }
+            KeyCode::Char(' ') => {
+                picker.mode = picker.mode.next();
+            }
+            KeyCode::Enter => {
+                self.submit_harness_picker(outcome);
+                return true;
+            }
+            _ => return true,
+        }
+        outcome.repaint = true;
+        true
+    }
+}
+
+pub(super) fn render_harness_picker_overlay(
+    b: &mut Buffer,
+    picker: &ClientHarnessPickerOverlay,
+    p: &Palette,
+) -> Option<super::render::OverlayRender> {
+    let screen = b.area;
+    let list_h = picker.choices.len() as u16;
+    let w = screen
+        .width
+        .saturating_sub(6)
+        .clamp(56, 84)
+        .min(screen.width);
+    let h = (list_h + 8).min(screen.height.saturating_sub(2));
+    if w < 30 || h < 10 {
+        return None;
+    }
+    let area = Rect::new(
+        screen.x + (screen.width - w) / 2,
+        screen.y + (screen.height - h) / 2,
+        w,
+        h,
+    );
+    let bg = Style::default()
+        .bg(p.panel_bg)
+        .remove_modifier(Modifier::DIM);
+    let border = Style::default()
+        .fg(p.accent)
+        .bg(p.panel_bg)
+        .remove_modifier(Modifier::DIM);
+
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            b[(x, y)].set_symbol(" ").set_style(bg);
+        }
+    }
+    for x in area.x..area.right() {
+        b[(x, area.y)]
+            .set_symbol(if x == area.x {
+                "┌"
+            } else if x + 1 == area.right() {
+                "┐"
+            } else {
+                "─"
+            })
+            .set_style(border);
+        let by = area.bottom() - 1;
+        b[(x, by)]
+            .set_symbol(if x == area.x {
+                "└"
+            } else if x + 1 == area.right() {
+                "┘"
+            } else {
+                "─"
+            })
+            .set_style(border);
+    }
+    for y in area.y + 1..area.bottom() - 1 {
+        b[(area.x, y)].set_symbol("│").set_style(border);
+        b[(area.right() - 1, y)].set_symbol("│").set_style(border);
+    }
+
+    let inner = Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2);
+    let origin_desc = picker
+        .origin_agent
+        .as_deref()
+        .map(|a| format!("{} ({a})", picker.origin_pane_id))
+        .unwrap_or_else(|| picker.origin_pane_id.clone());
+    put_text(
+        b,
+        inner.x + 1,
+        inner.y,
+        inner.width.saturating_sub(5),
+        &format!("Launch Harness · beside {origin_desc}"),
+        bg.fg(p.text).add_modifier(Modifier::BOLD),
+    );
+    let close_rect = Rect::new(inner.right().saturating_sub(3), inner.y, 3, 1);
+    put_text(
+        b,
+        close_rect.x,
+        close_rect.y,
+        close_rect.width,
+        " × ",
+        Style::default().fg(p.overlay0).bg(p.panel_bg),
+    );
+
+    // Interactive toggle pills on line +2
+    let place_pill = format!(" {} ", picker.placement.label());
+    let place_w = display_width(&place_pill);
+    let place_rect = Rect::new(inner.x + 1, inner.y + 2, place_w, 1);
+    put_text(
+        b,
+        place_rect.x,
+        place_rect.y,
+        place_rect.width,
+        &place_pill,
+        Style::default()
+            .fg(p.text)
+            .bg(p.surface1)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let mode_pill = format!(" {} ", picker.mode.label());
+    let mode_w = display_width(&mode_pill);
+    let mode_rect = Rect::new(place_rect.right() + 2, inner.y + 2, mode_w, 1);
+    let mode_fg = match picker.mode {
+        HarnessPairMode::SteerSibling => p.green,
+        HarnessPairMode::OrchestratorWorker => Color::Rgb(92, 158, 255),
+        HarnessPairMode::Independent => p.overlay0,
+    };
+    put_text(
+        b,
+        mode_rect.x,
+        mode_rect.y,
+        mode_rect.width,
+        &mode_pill,
+        Style::default()
+            .fg(mode_fg)
+            .bg(p.surface0)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    put_text(
+        b,
+        inner.x,
+        inner.y + 3,
+        inner.width,
+        &"─".repeat(inner.width as usize),
+        bg.fg(p.surface1),
+    );
+
+    let mut row_hits = Vec::new();
+    for (idx, choice) in picker.choices.iter().enumerate() {
+        let ry = inner.y + 4 + idx as u16;
+        if ry >= inner.bottom().saturating_sub(2) {
+            break;
+        }
+        let row_rect = Rect::new(inner.x + 1, ry, inner.width.saturating_sub(2), 1);
+        let active = idx == picker.selected;
+        let installed = picker.available.get(idx).copied().unwrap_or(true);
+        let row_bg = if active { p.selection_bg } else { p.panel_bg };
+        b.set_style(row_rect, Style::default().bg(row_bg));
+        let brand = if installed {
+            Color::Rgb(choice.rgb.0, choice.rgb.1, choice.rgb.2)
+        } else {
+            p.surface1
+        };
+        put_text(
+            b,
+            row_rect.x + 1,
+            ry,
+            2,
+            choice.icon,
+            Style::default().fg(brand).bg(row_bg),
+        );
+        let name_fg = if installed { p.text } else { p.overlay0 };
+        let name_style = if active {
+            Style::default()
+                .fg(name_fg)
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(name_fg).bg(row_bg)
+        };
+        put_text(b, row_rect.x + 4, ry, 28, choice.label, name_style);
+        let detail_x = row_rect.x + 33;
+        if detail_x < row_rect.right() {
+            let detail_text = if installed {
+                choice.detail.to_owned()
+            } else {
+                format!("(not installed: {})", choice.command)
+            };
+            put_text(
+                b,
+                detail_x,
+                ry,
+                row_rect.right().saturating_sub(detail_x),
+                &detail_text,
+                Style::default()
+                    .fg(if installed { p.overlay0 } else { p.surface1 })
+                    .bg(row_bg),
+            );
+        }
+        row_hits.push((row_rect, idx));
+    }
+
+    let status_y = inner.bottom().saturating_sub(2);
+    if let Some(err) = picker.error.as_deref() {
+        put_text(
+            b,
+            inner.x + 1,
+            status_y,
+            inner.width.saturating_sub(2),
+            err,
+            bg.fg(p.red),
+        );
+    }
+    let footer_y = inner.bottom().saturating_sub(1);
+    put_text(
+        b,
+        inner.x + 1,
+        footer_y,
+        inner.width.saturating_sub(2),
+        "↵ launch · tab placement · space mode · esc cancel",
+        bg.fg(p.overlay0),
+    );
+
+    Some(super::render::OverlayRender {
+        area,
+        primary: place_rect,
+        clear: mode_rect,
+        cancel: close_rect,
+        usage_editor_rows: row_hits,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_picker_blocks_restricted_provider_in_restricted_workspace() {
+        let prev = std::env::var_os("NUCLEON_RESTRICTED_PATHS");
+        std::env::set_var("NUCLEON_RESTRICTED_PATHS", "acme-corp");
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+        state.overlay = Some(ClientShellOverlay::HarnessPicker(
+            ClientHarnessPickerOverlay {
+                origin_pane_id: "w1:p1".into(),
+                origin_workspace_id: "w1".into(),
+                origin_agent: Some("agy".into()),
+                origin_cwd: Some("/dev/acme-corp".into()),
+                placement: HarnessPlacement::SplitRight,
+                mode: HarnessPairMode::SteerSibling,
+                choices: HARNESS_CHOICES.to_vec(),
+                available: vec![true; HARNESS_CHOICES.len()],
+                selected: 2, // OpenCode · DeepSeek Flash
+                error: None,
+            },
+        ));
+        let mut outcome = ClientShellInput::default();
+        state.submit_harness_picker(&mut outcome);
+        if let Some(prev) = prev {
+            std::env::set_var("NUCLEON_RESTRICTED_PATHS", prev);
+        } else {
+            std::env::remove_var("NUCLEON_RESTRICTED_PATHS");
+        }
+        let Some(ClientShellOverlay::HarnessPicker(picker)) = state.overlay.as_ref() else {
+            panic!("picker should remain open with error");
+        };
+        assert!(picker
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("privacy policy")));
+    }
+
+    #[test]
+    fn harness_picker_refuses_missing_cli() {
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+        let choices = HARNESS_CHOICES.to_vec();
+        let mut available = vec![true; choices.len()];
+        let dsh_idx = choices.iter().position(|c| c.id == "dsh").unwrap();
+        available[dsh_idx] = false;
+        state.overlay = Some(ClientShellOverlay::HarnessPicker(
+            ClientHarnessPickerOverlay {
+                origin_pane_id: "w1:p1".into(),
+                origin_workspace_id: "w1".into(),
+                origin_agent: Some("agy".into()),
+                origin_cwd: Some("/tmp".into()),
+                placement: HarnessPlacement::SplitRight,
+                mode: HarnessPairMode::SteerSibling,
+                choices,
+                available,
+                selected: dsh_idx,
+                error: None,
+            },
+        ));
+        let mut outcome = ClientShellInput::default();
+        state.submit_harness_picker(&mut outcome);
+        let Some(ClientShellOverlay::HarnessPicker(picker)) = state.overlay.as_ref() else {
+            panic!("picker should remain open with error");
+        };
+        assert!(picker
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Not installed")));
+    }
+
+    #[test]
+    fn launch_command_includes_sibling_and_worker_env() {
+        let steer = PendingHarnessLaunch {
+            origin_pane_id: "w1:p1".into(),
+            origin_agent: Some("agy".into()),
+            choice: HARNESS_CHOICES[1], // Codex
+            mode: HarnessPairMode::SteerSibling,
+        };
+        let cmd = build_launch_shell_command(&steer);
+        assert!(cmd.contains("NUCLEON_PEER_TARGET='w1:p1'"));
+        assert!(cmd.contains("codex"));
+
+        let worker = PendingHarnessLaunch {
+            origin_pane_id: "w1:p1".into(),
+            origin_agent: Some("agy".into()),
+            choice: HARNESS_CHOICES[2], // OpenCode
+            mode: HarnessPairMode::OrchestratorWorker,
+        };
+        let cmd = build_launch_shell_command(&worker);
+        assert!(cmd.contains("NUCLEON_ORCH_PARENT='w1:p1'"));
+        assert!(cmd.contains("opencode"));
+    }
+}

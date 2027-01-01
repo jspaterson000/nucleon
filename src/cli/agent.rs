@@ -21,6 +21,7 @@ pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
         "read" => agent_read(&args[1..]),
         "send-keys" => agent_send_keys(&args[1..]),
         "prompt" => agent_prompt(&args[1..]),
+        "steer" => agent_steer(&args[1..]),
         "rename" => agent_rename(&args[1..]),
         "focus" => agent_focus(&args[1..]),
         "wait" => agent_wait(&args[1..]),
@@ -850,6 +851,110 @@ fn agent_prompt(args: &[String]) -> std::io::Result<i32> {
     super::print_response(&response)
 }
 
+fn agent_steer(args: &[String]) -> std::io::Result<i32> {
+    let Some(target) = args.first() else {
+        eprintln!(
+            "usage: herdr agent steer <target> <message> [--no-wait] [--timeout MS] [--lines N]"
+        );
+        return Ok(2);
+    };
+    let Some(text) = args.get(1) else {
+        eprintln!("agent steer requires a message");
+        return Ok(2);
+    };
+    let mut wait = true;
+    let mut timeout_ms: Option<u64> = Some(120_000);
+    let mut lines: u32 = 40;
+    let mut index = 2;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--no-wait" => {
+                wait = false;
+                index += 1;
+            }
+            "--wait" => {
+                wait = true;
+                index += 1;
+            }
+            "--timeout" => {
+                let Some(value) = args.get(index + 1) else {
+                    eprintln!("missing value for --timeout");
+                    return Ok(2);
+                };
+                timeout_ms = match parse_timeout(value) {
+                    Ok(ms) => Some(ms),
+                    Err(code) => return Ok(code),
+                };
+                index += 2;
+            }
+            "--lines" => {
+                let Some(value) = args.get(index + 1) else {
+                    eprintln!("missing value for --lines");
+                    return Ok(2);
+                };
+                match value.parse::<u32>() {
+                    Ok(n) if n > 0 => lines = n,
+                    _ => {
+                        eprintln!("invalid --lines value: {value}");
+                        return Ok(2);
+                    }
+                }
+                index += 2;
+            }
+            option => {
+                eprintln!("unknown option: {option}");
+                return Ok(2);
+            }
+        }
+    }
+
+    let prompt_resp = super::send_request(&Request {
+        id: "cli:agent:steer:prompt".into(),
+        method: Method::AgentPrompt(AgentPromptParams {
+            target: target.clone(),
+            text: text.clone(),
+            wait: wait.then_some(AgentPromptWaitOptions {
+                until: vec![
+                    crate::api::schema::AgentStatus::Idle,
+                    crate::api::schema::AgentStatus::Blocked,
+                ],
+                timeout_ms,
+                submission_deadline: None,
+            }),
+        }),
+    })?;
+    if prompt_resp.get("error").is_some() {
+        return super::print_response(&prompt_resp);
+    }
+
+    let read_resp = super::send_request(&Request {
+        id: "cli:agent:steer:read".into(),
+        method: Method::AgentRead(AgentReadParams {
+            target: target.clone(),
+            source: ReadSource::Recent,
+            lines: Some(lines),
+            format: ReadFormat::Text,
+            strip_ansi: true,
+        }),
+    })?;
+    let output_text = read_resp["result"]["read"]["text"]
+        .as_str()
+        .unwrap_or_default();
+    let payload = serde_json::json!({
+        "ok": true,
+        "result": {
+            "target": target,
+            "prompt": prompt_resp["result"],
+            "output": output_text,
+        }
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+    );
+    Ok(0)
+}
+
 fn agent_send_keys(args: &[String]) -> std::io::Result<i32> {
     if args.len() < 2 {
         eprintln!("usage: herdr agent send-keys <target> <key> [key ...]");
@@ -936,6 +1041,7 @@ fn print_agent_help() {
     eprintln!("  herdr agent read <target> [--source visible|recent|recent-unwrapped|detection] [--lines N] [--format text|ansi] [--ansi]");
     eprintln!("  herdr agent send-keys <target> <key> [key ...]");
     eprintln!("  herdr agent prompt <target> <text> [--wait] [--until STATUS]... [--timeout MS]");
+    eprintln!("  herdr agent steer <target> <message> [--no-wait] [--timeout MS] [--lines N]");
     eprintln!("  herdr agent rename <target> <name>|--clear");
     eprintln!("  herdr agent focus <target>");
     eprintln!("  herdr agent wait <target> [--until STATUS]... [--timeout MS]");

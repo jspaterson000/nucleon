@@ -25,6 +25,10 @@ id = "cursor"
 path = "cursor.toml"
 
 [[agents]]
+id = "deepseek"
+path = "deepseek.toml"
+
+[[agents]]
 id = "devin"
 path = "devin.toml"
 

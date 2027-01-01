@@ -1,10 +1,10 @@
 #!/bin/sh
-# Nucleonic installer.
+# Nucleon installer.
 #   curl -fsSL https://github.com/jspaterson000/nucleonic/releases/latest/download/install.sh | sh
 set -eu
 
-MANIFEST_URL="${NUCLEONIC_MANIFEST_URL:-https://github.com/jspaterson000/nucleonic/releases/latest/download/nucleonic.json}"
-LIB_DIR="$HOME/.local/lib/nucleonic"
+MANIFEST_URL="${NUCLEON_MANIFEST_URL:-${NUCLEONIC_MANIFEST_URL:-https://github.com/jspaterson000/nucleonic/releases/latest/download/nucleon.json}}"
+LIB_DIR="$HOME/.local/lib/nucleon"
 BIN_DIR="$HOME/.local/bin"
 SOURCE=0
 SKIP_SETUP=0
@@ -19,7 +19,7 @@ fail() {
 
 usage() {
   cat <<'USAGE'
-Nucleonic installer
+Nucleon installer
 
   install.sh                 Download the latest build, then run setup
   install.sh --defaults      Use the recommended settings without questions
@@ -65,14 +65,14 @@ download() {
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT
   trap 'exit 1' HUP INT TERM
-  curl -fsSL --retry 3 --max-time 30 -o "$TMP/nucleonic.json" "$MANIFEST_URL" ||
+  curl -fsSL --retry 3 --max-time 30 -o "$TMP/nucleon.json" "$MANIFEST_URL" ||
     fail "could not download the release list"
   asset="$(python3 -c '
 import json, sys
 asset = json.load(open(sys.argv[1]))["assets"][sys.argv[2]]
 print(asset["url"], asset["sha256"])
-' "$TMP/nucleonic.json" "$os-$arch")" || fail "no build is available for $os-$arch"
-  echo "Downloading Nucleonic for $os-$arch..."
+' "$TMP/nucleon.json" "$os-$arch")" || fail "no build is available for $os-$arch"
+  echo "Downloading Nucleon for $os-$arch..."
   curl -fsSL --retry 3 --max-time 300 -o "$TMP/herdr" "${asset% *}" || fail "download failed"
   actual="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$TMP/herdr")"
   [ "$actual" = "${asset##* }" ] || fail "the download is damaged (checksum mismatch)"
@@ -81,7 +81,7 @@ print(asset["url"], asset["sha256"])
 
 build() {
   root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
-  [ -f "$root/Cargo.toml" ] || fail "--from-source must run from a Nucleonic checkout"
+  [ -f "$root/Cargo.toml" ] || fail "--from-source must run from a Nucleon checkout"
   command -v cargo >/dev/null 2>&1 || fail "cargo is required (https://rustup.rs)"
   if [ -z "${ZIG:-}" ] && ! command -v zig >/dev/null 2>&1; then
     ZIG="$(mise which zig 2>/dev/null || true)"
@@ -104,6 +104,9 @@ chmod 755 "$LIB_DIR/.herdr.tmp"
   rm -f "$LIB_DIR/.herdr.tmp"
   fail "this build does not run on this computer"
 }
+if [ -f "$LIB_DIR/herdr" ]; then
+  cp -f "$LIB_DIR/herdr" "$LIB_DIR/herdr.bak"
+fi
 mv -f "$LIB_DIR/.herdr.tmp" "$LIB_DIR/herdr"
 echo "Installed $("$LIB_DIR/herdr" --version)"
 
@@ -117,7 +120,6 @@ if [ "$SKIP_SETUP" -eq 1 ]; then
 elif [ "$DEFAULTS" -eq 1 ]; then
   "$LIB_DIR/herdr" setup --defaults
 elif [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
-  # The script itself can arrive on stdin, so setup reads the keyboard directly.
   "$LIB_DIR/herdr" setup </dev/tty
 else
   "$LIB_DIR/herdr" setup --defaults

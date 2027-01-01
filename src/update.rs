@@ -1,7 +1,7 @@
 //! Self-update mechanism.
 //!
 //! Checks the hosted herdr.dev update manifest for newer versions.
-//! Manual `nucleonic update` downloads and installs the binary.
+//! Manual `nucleon update` downloads and installs the binary.
 //! Background checks only surface availability and release notes.
 //! Uses `curl` as a subprocess for HTTP — no additional Rust HTTP dependencies.
 //! JSON parsing uses serde_json (already in deps for persistence).
@@ -23,10 +23,10 @@ use interprocess::local_socket::traits::Stream as _;
 use serde::{Deserialize, Deserializer};
 
 const STABLE_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/latest.json";
-/// Nucleonic publishes rolling builds in the preview manifest format.
-const PREVIEW_UPDATE_MANIFEST_URL: &str = crate::build_info::NUCLEONIC_MANIFEST_URL;
+/// Nucleon publishes rolling builds in the preview manifest format.
+const PREVIEW_UPDATE_MANIFEST_URL: &str = crate::build_info::NUCLEON_MANIFEST_URL;
 const HOMEBREW_FORMULA_API_URL: &str = "https://formulae.brew.sh/api/formula/herdr.json";
-const HERDR_UPDATE_COMMAND: &str = "nucleonic update";
+const HERDR_UPDATE_COMMAND: &str = "nucleon update";
 const HOMEBREW_UPDATE_COMMAND: &str = "brew update && brew upgrade herdr";
 const MISE_UPDATE_COMMAND: &str = "mise upgrade herdr";
 const NIX_UPDATE_COMMAND: &str = "update through Nix";
@@ -532,7 +532,7 @@ fn first_windows_stable_is_pending(
 }
 
 fn check_latest() -> Result<Option<ReleaseInfo>, String> {
-    // A direct install always follows Nucleonic builds, whatever channel an older config
+    // A direct install always follows Nucleon builds, whatever channel an older config
     // names. The stable manifest belongs to upstream Herdr and would replace this fork.
     let package_managed = is_mise_managed_install() || is_nix_managed_install();
     if UpdateChannel::configured() == UpdateChannel::Preview || !package_managed {
@@ -964,7 +964,7 @@ fn plan_running_server_updates(
         )
         .map_err(|err| {
             format!(
-                "failed to read status for herdr target {} at {}: {err}. stop it with `{}` and run `nucleonic update` again",
+                "failed to read status for herdr target {} at {}: {err}. stop it with `{}` and run `nucleon update` again",
                 target.label,
                 target.socket_path.display(),
                 target.stop_command
@@ -973,7 +973,7 @@ fn plan_running_server_updates(
             Some(server) => server,
             None if target.must_be_running => {
                 return Err(format!(
-                        "herdr target {} looked running, but its status API did not respond at {}. stop it with `{}` and run `nucleonic update` again",
+                        "herdr target {} looked running, but its status API did not respond at {}. stop it with `{}` and run `nucleon update` again",
                     target.label,
                     target.socket_path.display(),
                     target.stop_command
@@ -981,7 +981,7 @@ fn plan_running_server_updates(
             }
             None if client_protocol_server_is_running_at(&target.client_socket_path) => {
                 return Err(format!(
-                    "herdr target {} has a client socket, but its status API did not respond at {}. stop it with `{}` and run `nucleonic update` again",
+                    "herdr target {} has a client socket, but its status API did not respond at {}. stop it with `{}` and run `nucleon update` again",
                     target.label,
                     target.socket_path.display(),
                     target.stop_command
@@ -999,7 +999,7 @@ fn plan_running_server_updates(
 
     if plans.is_empty() && target_client_protocol_server_is_running()? {
         return Err(format!(
-            "a herdr server is listening, but its status API is unavailable; try `{}`, or stop the old server process manually, then run `nucleonic update` again",
+            "a herdr server is listening, but its status API is unavailable; try `{}`, or stop the old server process manually, then run `nucleon update` again",
             crate::session::local_stop_command()
         ));
     }
@@ -1132,7 +1132,7 @@ fn prompt_to_stop_old_servers_before_update(
 ) -> Result<bool, String> {
     if !io::stdin().is_terminal() {
         return Err(
-            "one or more Herdr sessions must stop for this update. Stop running Herdr sessions when ready, then run `nucleonic update` again from an interactive terminal."
+            "one or more Herdr sessions must stop for this update. Stop running Herdr sessions when ready, then run `nucleon update` again from an interactive terminal."
                 .to_string(),
         );
     }
@@ -1899,7 +1899,7 @@ pub(crate) fn update_install_command() -> &'static str {
 pub(crate) fn update_install_instruction(install_command: &str) -> String {
     match install_command {
         HERDR_UPDATE_COMMAND => {
-            "detach, run `nucleonic update`, then run Herdr again to reconnect".to_string()
+            "detach, run `nucleon update`, then run Herdr again to reconnect".to_string()
         }
         HOMEBREW_UPDATE_COMMAND => {
             "detach, run `brew update && brew upgrade herdr`, then run Herdr again to reconnect"
@@ -2108,7 +2108,7 @@ fn homebrew_cellar_keg_root(path: &Path) -> Option<PathBuf> {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Manual self-update command (`nucleonic update`).
+/// Manual self-update command (`nucleon update`).
 pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
     let channel = UpdateChannel::configured();
 
@@ -2146,7 +2146,7 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
     }
 
     if running_inside_herdr() {
-        return Err("run `nucleonic update` outside herdr after detaching from the session".into());
+        return Err("run `nucleon update` outside herdr after detaching from the session".into());
     }
 
     eprintln!("checking {} channel for updates...", channel.as_str());
@@ -2207,7 +2207,7 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
             && !prompt_to_complete_plain_update(&server_update_decisions, &release)?
         {
             eprintln!("Herdr was not updated.");
-            eprintln!("Stop running Herdr sessions when ready, then run `nucleonic update` again.");
+            eprintln!("Stop running Herdr sessions when ready, then run `nucleon update` again.");
             return Ok(current);
         }
         install_downloaded_update(downloaded_update)?;
@@ -2265,7 +2265,7 @@ fn saved_machine_update_notice_lines(
     ];
     lines.extend(labels.into_iter().map(|label| format!("  {label}")));
     lines.push(
-        "run `nucleonic update` on each one. it will tell you what to restart there.".to_string(),
+        "run `nucleon update` on each one. it will tell you what to restart there.".to_string(),
     );
     lines
 }
@@ -2344,7 +2344,7 @@ fn refresh_installed_files(updated_exe: &Path) {
         .args(["setup", "--refresh"])
         .status();
     if !refreshed.is_ok_and(|status| status.success()) {
-        eprintln!("some helper files were not updated. run `nucleonic setup --refresh` to retry.");
+        eprintln!("some helper files were not updated. run `nucleon setup --refresh` to retry.");
     }
 }
 
@@ -2558,7 +2558,7 @@ mod tests {
                 "your SSH machines run their own herdr and may be older:",
                 "  rohan",
                 "  workbox",
-                "run `nucleonic update` on each one. it will tell you what to restart there.",
+                "run `nucleon update` on each one. it will tell you what to restart there.",
             ]
         );
     }
@@ -2978,7 +2978,7 @@ mod tests {
     fn update_install_instruction_distinguishes_install_from_restart() {
         assert_eq!(
             update_install_instruction(HERDR_UPDATE_COMMAND),
-            "detach, run `nucleonic update`, then run Herdr again to reconnect"
+            "detach, run `nucleon update`, then run Herdr again to reconnect"
         );
         assert_eq!(
             update_install_instruction(HOMEBREW_UPDATE_COMMAND),

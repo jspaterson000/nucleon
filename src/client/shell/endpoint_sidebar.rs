@@ -1,4 +1,4 @@
-use super::render::{ShellRenderState, display_width, put_right_text, put_text};
+use super::render::{display_width, put_right_text, put_text, ShellRenderState};
 use super::*;
 
 fn collapsed_groups_for_endpoint<'a>(
@@ -260,8 +260,8 @@ fn render_agent_first_collapsed(
 
     let machine_count = state.endpoints.len().min(3) as u16;
     let has_usage = state.usage.enabled;
-    // Bottom dock: hairline(1) + [telemetry(1)] + machines(N) + air(1) + '+'(1) + '»'(1)
-    let dock_h = (1 + u16::from(has_usage) + machine_count + 3).min(content.height);
+    // Bottom dock: hairline(1) + [telemetry(1)] + machines(N) + air(1) + ask(1) + '+'(1) + '»'(1)
+    let dock_h = (1 + u16::from(has_usage) + machine_count + 4).min(content.height);
     let agents_h = content.height.saturating_sub(dock_h);
     let agents_area = Rect::new(content.x, content.y, content.width, agents_h);
     super::endpoint_agents::render_collapsed_icon_rail(
@@ -389,11 +389,24 @@ fn render_agent_first_collapsed(
         y = y.saturating_add(1);
     }
 
-    // Bottom controls: `+` launcher and `»` expand button
+    // Bottom controls: quick-ask `✦`, `+` launcher, and `»` expand button
     let expand_y = content.bottom().saturating_sub(1);
     if config.mouse_capture && expand_y > dock_y + 1 {
         let plus_y = expand_y.saturating_sub(1);
         if plus_y >= y {
+            let ask_y = plus_y.saturating_sub(1);
+            if ask_y >= y {
+                let ask_rect = Rect::new(content.x, ask_y, content.width, 1);
+                hits.quick_ask_button = ask_rect;
+                put_text(
+                    buffer,
+                    content.x.saturating_add(content.width / 2),
+                    ask_y,
+                    1,
+                    "✦",
+                    Style::default().fg(ratatui::style::Color::Rgb(77, 107, 254)),
+                );
+            }
             let plus_rect = Rect::new(content.x, plus_y, content.width, 1);
             hits.new_workspace = plus_rect;
             put_text(
@@ -1138,12 +1151,62 @@ fn render_machine_summaries(
             ..area
         };
         let menu_width = 5u16.min(footer_area.width);
-        hits.global_launcher = Rect::new(
-            footer_area.right().saturating_sub(menu_width),
-            footer_y,
-            menu_width,
-            1,
-        );
+        let menu_left = footer_area.right().saturating_sub(menu_width);
+        // Subtle `?` cheatsheet trigger right beside `menu` for 1-click access to all shortcuts & commands.
+        let help_left = menu_left.saturating_sub(3);
+        let ask_start = area.x.saturating_add(btn_w).saturating_add(2);
+        let show_help = help_left > ask_start.saturating_add(6);
+        let right_bound = if show_help { help_left } else { menu_left };
+        let avail = right_bound.saturating_sub(ask_start).saturating_sub(1);
+        let (ask_text, ask_hint) = if avail >= 10 {
+            ("✦ ask", " \u{2325}Q")
+        } else if avail >= 5 {
+            ("✦ ask", "")
+        } else {
+            ("", "")
+        };
+        if !ask_text.is_empty() {
+            let total_w = display_width(ask_text).saturating_add(display_width(ask_hint));
+            hits.quick_ask_button = Rect::new(ask_start, footer_y, total_w, 1);
+            put_text(
+                buffer,
+                ask_start,
+                footer_y,
+                1,
+                "✦",
+                Style::default().fg(ratatui::style::Color::Rgb(242, 242, 240)),
+            );
+            put_text(
+                buffer,
+                ask_start.saturating_add(1),
+                footer_y,
+                display_width(ask_text).saturating_sub(1),
+                &ask_text[("✦".len())..],
+                Style::default().fg(palette.overlay0),
+            );
+            if !ask_hint.is_empty() {
+                put_text(
+                    buffer,
+                    ask_start.saturating_add(display_width(ask_text)),
+                    footer_y,
+                    display_width(ask_hint),
+                    ask_hint,
+                    Style::default().fg(palette.surface_dim),
+                );
+            }
+        }
+        if show_help {
+            hits.help_button = Rect::new(help_left, footer_y, 2, 1);
+            put_text(
+                buffer,
+                help_left,
+                footer_y,
+                1,
+                "?",
+                Style::default().fg(palette.overlay0),
+            );
+        }
+        hits.global_launcher = Rect::new(menu_left, footer_y, menu_width, 1);
         put_right_text(
             buffer,
             footer_area,
@@ -1320,11 +1383,14 @@ fn is_wakeable_devbox(endpoint: &ClientShellEndpoint) -> bool {
     }
     let configured = LABELS.get_or_init(|| {
         let mut out = Vec::new();
-        if let Ok(env_val) = std::env::var("NUCLEONIC_SLEEPING_HOSTS") {
-            out.extend(parse_wakeable_labels(&env_val));
+        for env_key in ["NUCLEON_SLEEPING_HOSTS", "NUCLEONIC_SLEEPING_HOSTS"] {
+            if let Ok(env_val) = std::env::var(env_key) {
+                out.extend(parse_wakeable_labels(&env_val));
+            }
         }
         if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
             for rel in [
+                ".config/nucleon/wakeable.json",
                 ".config/nucleonic/wakeable.json",
                 ".config/herdr/devbox.json",
             ] {
@@ -1384,8 +1450,9 @@ fn host_compute_load(endpoint: &ClientShellEndpoint) -> Option<ComputeLoadSample
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let state_dir = std::env::var_os("NUCLEONIC_HOST_METRICS_DIR")
+    let state_dir = std::env::var_os("NUCLEON_HOST_METRICS_DIR")
         .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("NUCLEONIC_HOST_METRICS_DIR").filter(|v| !v.is_empty()))
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")

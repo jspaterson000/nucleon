@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nucleonic Telemetry: calm, spacious, pure-black Omarchy/btop fullscreen dashboard.
+"""Nucleon Telemetry: calm, spacious, pure-black Omarchy/btop fullscreen dashboard.
 
 Zero heavy box borders — pure #000000 canvas, hairline dividers, generous negative space,
 stacked provider-tinted Braille velocity curves, 7-day forecast gauges, ranked models,
@@ -25,11 +25,19 @@ import tty
 DB_PATH = Path.home() / '.local/share/herdr/usage.db'
 _XDG_CACHE = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache')))
 CACHE_DIRS = [
-    Path(os.environ.get('NUCLEONIC_USAGE_CACHE_DIR') or str(_XDG_CACHE / 'nucleonic')),
+    Path(
+        os.environ.get('NUCLEON_USAGE_CACHE_DIR')
+        or os.environ.get('NUCLEONIC_USAGE_CACHE_DIR')
+        or str(_XDG_CACHE / 'nucleon')
+    ),
+    _XDG_CACHE / 'nucleonic',
     _XDG_CACHE / 'herdr',
 ]
 
-_CUSTOM = os.environ.get('NUCLEONIC_CUSTOM_ICONS') == '1' or (
+_CUSTOM = (
+    os.environ.get('NUCLEON_CUSTOM_ICONS') == '1'
+    or os.environ.get('NUCLEONIC_CUSTOM_ICONS') == '1'
+    or (
     sys.platform == 'darwin'
     and (Path.home() / 'Library/Fonts/HerdrSidebarLogosLarge-Regular.ttf').is_file()
 )

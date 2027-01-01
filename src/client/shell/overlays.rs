@@ -24,6 +24,7 @@ pub(crate) struct OverlayRender {
     pub(crate) settings_popup: Rect,
     pub(crate) settings_tabs: Vec<(Rect, ClientSettingsSection)>,
     pub(crate) settings_choices: Vec<(Rect, usize)>,
+    pub(crate) usage_editor_rows: Vec<(Rect, usize)>,
     pub(crate) product_announcement_scrollbar: Rect,
     pub(crate) product_announcement_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(crate) product_announcement_max_scroll: usize,
@@ -79,6 +80,13 @@ pub(crate) fn render_client_overlay(
         ClientShellOverlay::WorktreeRemove(v) => {
             worktree_overlays::render_worktree_remove_overlay(b, v, p)
         }
+        ClientShellOverlay::UsageAccountEditor(v) => render_usage_account_editor_overlay(b, v, p),
+        ClientShellOverlay::QuickAsk(v) => {
+            super::super::quick_ask::render_quick_ask_overlay(b, v, p)
+        }
+        ClientShellOverlay::HarnessPicker(v) => {
+            super::super::harness_picker::render_harness_picker_overlay(b, v, p)
+        }
         ClientShellOverlay::ContextMenu(_) | ClientShellOverlay::GlobalMenu(_) => None,
     }
 }
@@ -88,9 +96,10 @@ pub(crate) fn render_global_menu(
     launcher: Rect,
     menu: &ClientGlobalMenuOverlay,
     snapshot: &ClientShellSnapshot,
+    agent_first: bool,
     palette: &Palette,
 ) -> Option<OverlayRender> {
-    let items = super::super::global_menu::global_menu_items(snapshot);
+    let items = super::super::global_menu::global_menu_items_for_mode(snapshot, agent_first);
     let screen = buffer.area;
     let width = items
         .iter()
@@ -1061,11 +1070,71 @@ fn help_lines(
     palette: &Palette,
 ) -> Vec<(usize, ratatui::text::Line<'static>)> {
     use ratatui::text::{Line, Span};
+    use std::borrow::Cow;
 
-    let groups = crate::input::filter_keybind_help_groups(
-        crate::input::keybind_help_groups(&keybinds.keybinds, &keybinds.prefix),
-        query,
-    );
+    let mut all_groups = crate::input::keybind_help_groups(&keybinds.keybinds, &keybinds.prefix);
+    all_groups.extend([
+        (
+            "nucleon · quick glance",
+            vec![
+                (
+                    "⌥Q / prefix+/ / ✦ ask".into(),
+                    Cow::Borrowed("Quick Ask (Codex Fast · Tab → DeepSeek Flash)"),
+                ),
+                (
+                    "⌥⇧S / prefix+S".into(),
+                    Cow::Borrowed("Split & Steer / Launch Harness picker"),
+                ),
+                (
+                    "⌘J / ⌥J".into(),
+                    Cow::Borrowed("next needs-me / done (press again to bounce back)"),
+                ),
+                (
+                    "⌘⇧D / ⌘⇧L / ⌘⇧U".into(),
+                    Cow::Borrowed("mark handled · move to Later · move to Next"),
+                ),
+                (
+                    "⌘N / ⌥N".into(),
+                    Cow::Borrowed("new session · machine + harness picker"),
+                ),
+                (
+                    "⌘U / ⌥U / click usage".into(),
+                    Cow::Borrowed("fullscreen Braille telemetry dashboard"),
+                ),
+                (
+                    "right-click usage row".into(),
+                    Cow::Borrowed("edit / hide stale account / add / restore"),
+                ),
+                (
+                    "right-click session".into(),
+                    Cow::Borrowed("Set Orchestrator · Spawn worker · note · rename"),
+                ),
+            ],
+        ),
+        (
+            "nucleon · harnesses & commands",
+            vec![
+                (
+                    "opencode / agy / codex".into(),
+                    Cow::Borrowed("OpenCode · Antigravity · Codex CLI harnesses"),
+                ),
+                (
+                    "nucleon pane siblings".into(),
+                    Cow::Borrowed("list adjacent panes in this split tab (--json)"),
+                ),
+                (
+                    "nucleon agent steer <id>".into(),
+                    Cow::Borrowed("prompt sibling agent, wait & read latest output"),
+                ),
+                (
+                    "nucleon-mcp --install-all".into(),
+                    Cow::Borrowed("wire MCP + live sibling hooks across all CLIs"),
+                ),
+            ],
+        ),
+    ]);
+
+    let groups = crate::input::filter_keybind_help_groups(all_groups, query);
     let key_width = groups
         .iter()
         .flat_map(|(_, entries)| entries.iter().map(|(key, _)| key.chars().count()))
@@ -1317,6 +1386,272 @@ fn render_confirm_close_overlay(
         worktree_search: Rect::default(),
         worktree_rows: Vec::new(),
         cursor: None,
+        ..OverlayRender::default()
+    })
+}
+
+fn render_usage_account_editor_overlay(
+    b: &mut Buffer,
+    editor: &ClientUsageAccountEditorOverlay,
+    p: &Palette,
+) -> Option<OverlayRender> {
+    use super::super::usage::{parse_hex_rgb, provider_visual};
+    use super::super::usage_accounts::PROVIDER_PRESETS;
+
+    let base = Style::default()
+        .bg(p.panel_bg)
+        .remove_modifier(Modifier::DIM);
+    let muted = base.fg(p.overlay0);
+    let text_style = base.fg(p.text);
+    let bold_text = text_style.add_modifier(Modifier::BOLD);
+
+    if let UsageAccountEditorMode::RestoreHidden { items, selected } = &editor.mode {
+        let list_h = (items.len().clamp(1, 8)) as u16;
+        let q = popup(b.area, 54, list_h + 7)?;
+        let i = panel(b, q, p.accent, p.panel_bg)?;
+        put_text(b, i.x, i.y, i.width, " Restore hidden accounts", bold_text);
+        put_text(
+            b,
+            i.x,
+            i.y + 1,
+            i.width,
+            " Select an account to bring back into the usage panel",
+            muted,
+        );
+        let mut row_hits = Vec::new();
+        for (idx, key) in items.iter().take(list_h as usize).enumerate() {
+            let r = Rect::new(i.x + 1, i.y + 3 + idx as u16, i.width.saturating_sub(2), 1);
+            let active = idx == *selected;
+            let st = if active {
+                Style::default()
+                    .fg(contrast(p))
+                    .bg(p.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                text_style
+            };
+            b.set_style(r, st);
+            let provider = key.split(':').next().unwrap_or(key);
+            let (icon, rgb) = provider_visual(provider, false);
+            put_text(
+                b,
+                r.x,
+                r.y,
+                2,
+                &format!(" {icon}"),
+                if active {
+                    st
+                } else {
+                    base.fg(ratatui::style::Color::Rgb(rgb.0, rgb.1, rgb.2))
+                },
+            );
+            put_text(b, r.x + 3, r.y, r.width.saturating_sub(3), key, st);
+            row_hits.push((r, idx));
+        }
+        let rs = row(i, &[12, 15, 12], 2, i.height.saturating_sub(1));
+        let [ok, all_btn, cancel] = rs.as_slice() else {
+            return None;
+        };
+        button(
+            b,
+            *ok,
+            " ↵ restore ",
+            Style::default()
+                .fg(contrast(p))
+                .bg(p.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+        button(
+            b,
+            *all_btn,
+            " restore all ",
+            Style::default()
+                .fg(p.text)
+                .bg(p.surface0)
+                .add_modifier(Modifier::BOLD),
+        );
+        button(
+            b,
+            *cancel,
+            " esc close ",
+            Style::default()
+                .fg(p.text)
+                .bg(p.surface0)
+                .add_modifier(Modifier::BOLD),
+        );
+        return Some(OverlayRender {
+            area: q,
+            primary: *ok,
+            clear: *all_btn,
+            cancel: *cancel,
+            usage_editor_rows: row_hits,
+            ..OverlayRender::default()
+        });
+    }
+
+    let title = match &editor.mode {
+        UsageAccountEditorMode::Add => " Add usage account",
+        UsageAccountEditorMode::Edit { .. } => " Edit usage account",
+        UsageAccountEditorMode::RestoreHidden { .. } => unreachable!(),
+    };
+    let q = popup(b.area, 64, 15)?;
+    let i = panel(b, q, p.accent, p.panel_bg)?;
+    put_text(b, i.x, i.y, i.width, title, bold_text);
+    put_text(
+        b,
+        i.x,
+        i.y + 1,
+        i.width,
+        " Pick a preset or edit fields · tab next · enter save",
+        muted,
+    );
+
+    // Preset strip (indices 0..PROVIDER_PRESETS.len() in usage_editor_rows)
+    let mut row_hits = Vec::new();
+    let mut px = i.x + 1;
+    let py = i.y + 3;
+    let current_provider = editor.provider.trim().to_ascii_lowercase();
+    for (idx, preset) in PROVIDER_PRESETS.iter().enumerate() {
+        let label = format!(" {} {} ", preset.icon, preset.label);
+        let w = display_width(&label);
+        if px.saturating_add(w) > i.right().saturating_sub(1) {
+            break;
+        }
+        let rect = Rect::new(px, py, w, 1);
+        let active = current_provider == preset.id;
+        let rgb = parse_hex_rgb(preset.color_hex).unwrap_or((176, 176, 174));
+        let st = if active {
+            Style::default()
+                .fg(contrast(p))
+                .bg(ratatui::style::Color::Rgb(rgb.0, rgb.1, rgb.2))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(ratatui::style::Color::Rgb(rgb.0, rgb.1, rgb.2))
+                .bg(p.surface0)
+        };
+        put_text(b, rect.x, rect.y, rect.width, &label, st);
+        row_hits.push((rect, idx));
+        px = px.saturating_add(w + 1);
+    }
+
+    // Fields (indices 100, 101, 102 in usage_editor_rows for click-to-focus)
+    let fields: [(&str, &TextEditor, &str); 3] = [
+        (
+            "Provider",
+            &editor.provider,
+            "deepseek / codex / near / custom",
+        ),
+        ("Tag", &editor.tag, "optional 1-char tag (e.g. 1, 2, w)"),
+        (
+            "Colour",
+            &editor.color,
+            "#rrggbb (blank = provider default)",
+        ),
+    ];
+    let mut cursor = None;
+    for (field_idx, (label, input, hint)) in fields.iter().enumerate() {
+        let fy = i.y + 5 + (field_idx as u16) * 2;
+        let focused = editor.focused_field == field_idx;
+        let label_st = if focused { bold_text } else { muted };
+        put_text(b, i.x + 1, fy, 10, label, label_st);
+        let field_rect = Rect::new(i.x + 11, fy, i.width.saturating_sub(12), 1);
+        row_hits.push((field_rect, 100 + field_idx));
+        let field_bg = if focused { p.surface1 } else { p.surface0 };
+        let field_st = Style::default().fg(p.text).bg(field_bg);
+        b.set_style(field_rect, field_st);
+        if input.is_empty() && !focused {
+            put_text(
+                b,
+                field_rect.x + 1,
+                field_rect.y,
+                field_rect.width.saturating_sub(2),
+                hint,
+                Style::default().fg(p.overlay0).bg(field_bg),
+            );
+        } else {
+            let inner_field = Rect::new(
+                field_rect.x + 1,
+                field_rect.y,
+                field_rect.width.saturating_sub(2),
+                1,
+            );
+            let field_cursor = text_editor::render(b, inner_field, input, field_st);
+            if focused {
+                cursor = field_cursor;
+            }
+        }
+    }
+
+    // Live preview row
+    let preview_y = i.y + 11;
+    let prov = if editor.provider.trim().is_empty() {
+        "custom"
+    } else {
+        editor.provider.trim()
+    };
+    let (icon, default_rgb) = provider_visual(prov, false);
+    let rgb = parse_hex_rgb(editor.color.trim()).unwrap_or(default_rgb);
+    let brand_col = ratatui::style::Color::Rgb(rgb.0, rgb.1, rgb.2);
+    put_text(b, i.x + 1, preview_y, 9, "Preview", muted);
+    put_text(b, i.x + 11, preview_y, 1, icon, base.fg(brand_col));
+    if let Some(ch) = editor.tag.trim().chars().next() {
+        let mut buf = [0u8; 4];
+        put_text(
+            b,
+            i.x + 12,
+            preview_y,
+            1,
+            ch.encode_utf8(&mut buf),
+            base.fg(p.teal),
+        );
+    }
+    put_text(
+        b,
+        i.x + 14,
+        preview_y,
+        12,
+        "━━━━━━──────",
+        base.fg(brand_col),
+    );
+    put_text(
+        b,
+        i.x + 28,
+        preview_y,
+        i.width.saturating_sub(29),
+        prov,
+        muted,
+    );
+
+    let rs = row(i, &[11, 12], 2, i.height.saturating_sub(1));
+    let [ok, cancel] = rs.as_slice() else {
+        return None;
+    };
+    button(
+        b,
+        *ok,
+        " ↵ save ",
+        Style::default()
+            .fg(contrast(p))
+            .bg(p.accent)
+            .add_modifier(Modifier::BOLD),
+    );
+    button(
+        b,
+        *cancel,
+        " esc cancel ",
+        Style::default()
+            .fg(p.text)
+            .bg(p.surface0)
+            .add_modifier(Modifier::BOLD),
+    );
+    Some(OverlayRender {
+        area: q,
+        primary: *ok,
+        clear: Rect::default(),
+        cancel: *cancel,
+        usage_editor_rows: row_hits,
+        cursor,
         ..OverlayRender::default()
     })
 }

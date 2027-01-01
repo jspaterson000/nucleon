@@ -257,8 +257,13 @@ fn render_agent_first_collapsed_single(
     let has_usage = usage.enabled;
     let dock_h = (1 + u16::from(has_usage) + 3).min(content.height);
     let agents_h = content.height.saturating_sub(dock_h);
-    let mut rows =
-        super::super::agent_sidebar::agent_rows(snapshot, config, None, &ClientEndpointId::Local, triage);
+    let mut rows = super::super::agent_sidebar::agent_rows(
+        snapshot,
+        config,
+        None,
+        &ClientEndpointId::Local,
+        triage,
+    );
     if config.agent_panel_sort == crate::config::AgentPanelSortConfig::Priority {
         rows.sort_by_key(|row| {
             (
@@ -273,7 +278,11 @@ fn render_agent_first_collapsed_single(
     }
     let top_y = content.y.saturating_add(u16::from(agents_h > 2));
     let avail = content.y.saturating_add(agents_h).saturating_sub(top_y) as usize;
-    let step: u16 = if rows.len().saturating_mul(2) <= avail { 2 } else { 1 };
+    let step: u16 = if rows.len().saturating_mul(2) <= avail {
+        2
+    } else {
+        1
+    };
     let mut y = top_y;
     for row in rows {
         if y >= content.y.saturating_add(agents_h) {
@@ -302,7 +311,11 @@ fn render_agent_first_collapsed_single(
                 y,
                 1,
                 "▎",
-                with_bg(Style::default().fg(palette.red).add_modifier(Modifier::BOLD)),
+                with_bg(
+                    Style::default()
+                        .fg(palette.red)
+                        .add_modifier(Modifier::BOLD),
+                ),
             );
         } else if row.focused {
             put_text(
@@ -381,6 +394,18 @@ fn render_agent_first_collapsed_single(
     let expand_y = content.bottom().saturating_sub(1);
     if config.mouse_capture && expand_y > dy {
         let plus_y = expand_y.saturating_sub(1);
+        let ask_y = plus_y.saturating_sub(1);
+        if ask_y >= dy {
+            hits.quick_ask_button = Rect::new(content.x, ask_y, content.width, 1);
+            put_text(
+                buffer,
+                content.x.saturating_add(content.width / 2),
+                ask_y,
+                1,
+                "✦",
+                Style::default().fg(ratatui::style::Color::Rgb(77, 107, 254)),
+            );
+        }
         hits.new_workspace = Rect::new(content.x, plus_y, content.width, 1);
         put_text(
             buffer,
@@ -613,12 +638,28 @@ pub(crate) fn render_sidebar(
         );
         let attention = super::super::global_menu::global_menu_attention(snapshot);
         let launcher_width = if attention { 8 } else { 6 }.min(workspace_area.width);
-        hits.global_launcher = Rect::new(
-            workspace_area.right().saturating_sub(launcher_width),
-            footer_y,
-            launcher_width,
-            1,
-        );
+        let launcher_left = workspace_area.right().saturating_sub(launcher_width);
+        let ask_x = workspace_area.x.saturating_add(6);
+        if launcher_left > ask_x.saturating_add(6) {
+            hits.quick_ask_button = Rect::new(ask_x, footer_y, 5, 1);
+            put_text(
+                buffer,
+                ask_x,
+                footer_y,
+                1,
+                "✦",
+                Style::default().fg(ratatui::style::Color::Rgb(77, 107, 254)),
+            );
+            put_text(
+                buffer,
+                ask_x.saturating_add(1),
+                footer_y,
+                4,
+                " ask",
+                Style::default().fg(palette.overlay0),
+            );
+        }
+        hits.global_launcher = Rect::new(launcher_left, footer_y, launcher_width, 1);
         if attention {
             let start_x = workspace_area.right().saturating_sub(6);
             put_text(

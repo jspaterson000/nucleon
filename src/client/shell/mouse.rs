@@ -1406,6 +1406,11 @@ impl ClientShellState {
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
+                    if super::contains(self.hits.quick_ask_button, point) {
+                        self.open_quick_ask_overlay();
+                        outcome.repaint = true;
+                        return;
+                    }
                     if super::contains(self.hits.global_launcher, point) {
                         self.toggle_global_menu();
                         outcome.repaint = true;
@@ -1579,6 +1584,143 @@ impl ClientShellState {
                         outcome.repaint = true;
                     }
                 }
+            }
+            return;
+        }
+        if matches!(self.overlay, Some(ClientShellOverlay::HarnessPicker(_))) {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if super::contains(self.hits.overlay_cancel, point)
+                        || !super::contains(self.hits.overlay_area, point)
+                    {
+                        self.overlay = None;
+                        outcome.repaint = true;
+                    } else if super::contains(self.hits.overlay_primary, point) {
+                        if let Some(ClientShellOverlay::HarnessPicker(picker)) =
+                            self.overlay.as_mut()
+                        {
+                            picker.placement = picker.placement.next();
+                        }
+                        outcome.repaint = true;
+                    } else if super::contains(self.hits.overlay_clear, point) {
+                        if let Some(ClientShellOverlay::HarnessPicker(picker)) =
+                            self.overlay.as_mut()
+                        {
+                            picker.mode = picker.mode.next();
+                        }
+                        outcome.repaint = true;
+                    } else if let Some((_, idx)) = self
+                        .hits
+                        .usage_editor_rows
+                        .iter()
+                        .find(|(rect, _)| super::contains(*rect, point))
+                        .copied()
+                    {
+                        if let Some(ClientShellOverlay::HarnessPicker(picker)) =
+                            self.overlay.as_mut()
+                        {
+                            picker.selected = idx;
+                        }
+                        self.submit_harness_picker(outcome);
+                    }
+                }
+                MouseEventKind::ScrollUp => {
+                    if let Some(ClientShellOverlay::HarnessPicker(picker)) = self.overlay.as_mut() {
+                        picker.selected = picker.selected.saturating_sub(1);
+                        outcome.repaint = true;
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(ClientShellOverlay::HarnessPicker(picker)) = self.overlay.as_mut() {
+                        picker.selected =
+                            (picker.selected + 1).min(picker.choices.len().saturating_sub(1));
+                        outcome.repaint = true;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if matches!(self.overlay, Some(ClientShellOverlay::QuickAsk(_))) {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if super::contains(self.hits.overlay_cancel, point)
+                        || !super::contains(self.hits.overlay_area, point)
+                    {
+                        if let Some(ClientShellOverlay::QuickAsk(mut qa)) = self.overlay.take() {
+                            qa.cancel_stream();
+                        }
+                        outcome.repaint = true;
+                    } else if super::contains(self.hits.overlay_primary, point) {
+                        if let Some(ClientShellOverlay::QuickAsk(qa)) = self.overlay.as_mut() {
+                            qa.cycle_profile(1);
+                        }
+                        outcome.repaint = true;
+                    } else if super::contains(self.hits.overlay_clear, point) {
+                        self.toggle_quick_ask_pane_context(outcome);
+                    }
+                }
+                MouseEventKind::ScrollUp => {
+                    if let Some(ClientShellOverlay::QuickAsk(qa)) = self.overlay.as_mut() {
+                        qa.follow_bottom = false;
+                        qa.scroll = qa.scroll.saturating_sub(3);
+                        outcome.repaint = true;
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(ClientShellOverlay::QuickAsk(qa)) = self.overlay.as_mut() {
+                        qa.scroll = qa.scroll.saturating_add(3);
+                        outcome.repaint = true;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if matches!(
+            self.overlay,
+            Some(ClientShellOverlay::UsageAccountEditor(_))
+        ) {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if super::contains(self.hits.overlay_cancel, point) {
+                        self.overlay = None;
+                        outcome.repaint = true;
+                    } else if super::contains(self.hits.overlay_primary, point) {
+                        self.submit_usage_account_editor(outcome);
+                    } else if super::contains(self.hits.overlay_clear, point) {
+                        if matches!(
+                            self.overlay,
+                            Some(ClientShellOverlay::UsageAccountEditor(
+                                ClientUsageAccountEditorOverlay {
+                                    mode: UsageAccountEditorMode::RestoreHidden { .. },
+                                    ..
+                                }
+                            ))
+                        ) {
+                            self.usage.unhide_all_accounts();
+                            self.overlay = None;
+                            outcome.repaint = true;
+                        }
+                    } else if let Some((_, index)) = self
+                        .hits
+                        .usage_editor_rows
+                        .iter()
+                        .find(|(rect, _)| super::contains(*rect, point))
+                        .copied()
+                    {
+                        self.click_usage_account_editor_row(index, outcome);
+                    }
+                }
+                MouseEventKind::ScrollUp => {
+                    self.move_usage_restore_selection(-1);
+                    outcome.repaint = true;
+                }
+                MouseEventKind::ScrollDown => {
+                    self.move_usage_restore_selection(1);
+                    outcome.repaint = true;
+                }
+                _ => {}
             }
             return;
         }
@@ -1848,6 +1990,22 @@ impl ClientShellState {
                     return;
                 }
                 if !self.sidebar_collapsed {
+                    if let Some((_, row_idx)) = self
+                        .hits
+                        .usage_rows
+                        .iter()
+                        .find(|(rect, _)| super::contains(*rect, point))
+                        .copied()
+                    {
+                        self.open_usage_row_context_menu(row_idx, mouse.column, mouse.row);
+                        outcome.repaint = true;
+                        return;
+                    }
+                    if super::contains(self.hits.usage_panel, point) {
+                        self.open_usage_panel_context_menu(mouse.column, mouse.row);
+                        outcome.repaint = true;
+                        return;
+                    }
                     if let Some((endpoint_id, pane_id)) = self
                         .hits
                         .endpoint_agents
@@ -2067,6 +2225,7 @@ impl ClientShellState {
                         .iter()
                         .find(|cmd| {
                             cmd.command.contains("herdr-telemetry")
+                                || cmd.command.contains("nucleon-telemetry")
                                 || cmd.command.contains("nucleonic-telemetry")
                         })
                         .cloned()
@@ -2099,13 +2258,27 @@ impl ClientShellState {
                 if self.handle_endpoint_machine_click(point, outcome) {
                     return;
                 }
+                if super::contains(self.hits.quick_ask_button, point) {
+                    self.open_quick_ask_overlay();
+                    outcome.repaint = true;
+                    return;
+                }
+                if super::contains(self.hits.help_button, point) {
+                    self.overlay = Some(ClientShellOverlay::Help(ClientHelpOverlay {
+                        query: TextEditor::default(),
+                        search_focused: false,
+                        scroll: 0,
+                    }));
+                    outcome.repaint = true;
+                    return;
+                }
                 if super::contains(self.hits.global_launcher, point) {
                     self.toggle_global_menu();
                     outcome.repaint = true;
                     return;
                 }
                 if super::contains(self.hits.new_workspace, point) {
-                    // "+ new shell" runs the same picker as Option+N (herdr-launch / nucleonic-launch).
+                    // "+ new shell" runs the same picker as Option+N (herdr-launch / nucleon-launch).
                     let picker = self
                         .config
                         .keybinds
@@ -2114,6 +2287,7 @@ impl ClientShellState {
                         .iter()
                         .find(|c| {
                             c.command.contains("herdr-launch")
+                                || c.command.contains("nucleon-launch")
                                 || c.command.contains("nucleonic-launch")
                                 || c.label.to_ascii_lowercase().contains("alt+n")
                         })

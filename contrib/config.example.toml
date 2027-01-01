@@ -1,5 +1,5 @@
-# Nucleonic configuration example (built on Herdr)
-# Copy to ~/.config/herdr/config.toml or generate interactively with `nucleonic setup`.
+# Nucleon configuration example (built on Herdr)
+# Copy to ~/.config/herdr/config.toml or generate interactively with `nucleon setup`.
 
 onboarding = false
 

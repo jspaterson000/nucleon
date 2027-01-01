@@ -1,8 +1,9 @@
 //! Build identity helpers.
 
-/// Rolling Nucleonic release manifest. Every push to `main` publishes a new one.
-pub const NUCLEONIC_MANIFEST_URL: &str =
-    "https://github.com/jspaterson000/nucleonic/releases/latest/download/nucleonic.json";
+/// Rolling Nucleon release manifest. Every push to `main` publishes a new one.
+/// Repository slug remains `jspaterson000/nucleonic` while remote clones migrate safely.
+pub const NUCLEON_MANIFEST_URL: &str =
+    "https://github.com/jspaterson000/nucleonic/releases/latest/download/nucleon.json";
 
 pub const BASE_VERSION: &str = env!("CARGO_PKG_VERSION");
 

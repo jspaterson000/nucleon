@@ -12,4 +12,4 @@
 The font uses the metrics of JetBrains Mono, copyright 2020 The JetBrains Mono Project Authors.
 It is available under the [SIL Open Font License 1.1](https://scripts.sil.org/OFL).
 
-The marks are trademarks of their owners. Nucleonic uses them only to identify each provider.
+The marks are trademarks of their owners. Nucleon uses them only to identify each provider.

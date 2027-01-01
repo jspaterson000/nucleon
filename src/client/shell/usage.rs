@@ -70,11 +70,25 @@ struct Window {
     resets_at: Option<u64>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct UsageAccountMeta {
+    pub(super) key: String,
+    pub(super) provider: String,
+    pub(super) tag: Option<String>,
+    pub(super) color_hex: String,
+    pub(super) is_custom: bool,
+}
+
+enum UsageWorkerCmd {
+    Refresh,
+}
+
 #[derive(Default)]
 pub(super) struct Usage {
     receiver: Option<mpsc::Receiver<Snapshot>>,
-    _stop: Option<mpsc::Sender<()>>,
+    control: Option<mpsc::Sender<UsageWorkerCmd>>,
     pub(super) snapshot: Snapshot,
+    pub(super) accounts: super::usage_accounts::UsageAccountsConfig,
     pub(super) enabled: bool,
     now: u64,
     next_clock: Option<Instant>,
@@ -86,13 +100,20 @@ impl Usage {
         if cfg!(test) {
             return Self::default();
         }
-        let Some(command) = std::env::var_os("NUCLEONIC_USAGE_COMMAND")
+        let accounts = super::usage_accounts::load_default();
+        let Some(command) = std::env::var_os("NUCLEON_USAGE_COMMAND")
+            .or_else(|| std::env::var_os("NUCLEONIC_USAGE_COMMAND"))
             .or_else(|| std::env::var_os("HERDR_USAGE_COMMAND"))
         else {
-            return Self::default();
+            let enabled = !accounts.custom.is_empty();
+            return Self {
+                accounts,
+                enabled,
+                ..Self::default()
+            };
         };
         let (sender, receiver) = mpsc::channel();
-        let (stop, stopped) = mpsc::channel();
+        let (control, worker_rx) = mpsc::channel();
         std::thread::spawn(move || {
             loop {
                 // Bound collector execution so a hung custom script never stalls updates.
@@ -104,19 +125,84 @@ impl Usage {
                     }
                 }
                 // 15 s: a cached run costs ~0.1 s, keeping the panel responsive.
-                if stopped.recv_timeout(Duration::from_secs(15))
-                    != Err(mpsc::RecvTimeoutError::Timeout)
-                {
-                    break;
+                match worker_rx.recv_timeout(Duration::from_secs(15)) {
+                    Ok(UsageWorkerCmd::Refresh) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         });
         Self {
             receiver: Some(receiver),
-            _stop: Some(stop),
+            control: Some(control),
+            accounts,
             enabled: true,
             ..Self::default()
         }
+    }
+
+    pub(super) fn refresh_now(&self) {
+        if let Some(control) = &self.control {
+            let _ = control.send(UsageWorkerCmd::Refresh);
+        }
+    }
+
+    pub(super) fn hide_account(&mut self, key: &str) {
+        self.accounts.hide(key);
+        super::usage_accounts::remove_stale_cache_files(key);
+        let _ = super::usage_accounts::save_default(&self.accounts);
+        self.refresh_now();
+    }
+
+    pub(super) fn unhide_account(&mut self, key: &str) -> bool {
+        let changed = self.accounts.unhide(key);
+        if changed {
+            let _ = super::usage_accounts::save_default(&self.accounts);
+            self.refresh_now();
+        }
+        changed
+    }
+
+    pub(super) fn unhide_all_accounts(&mut self) -> bool {
+        let changed = self.accounts.unhide_all();
+        if changed {
+            let _ = super::usage_accounts::save_default(&self.accounts);
+            self.refresh_now();
+        }
+        changed
+    }
+
+    pub(super) fn upsert_account(
+        &mut self,
+        original_key: Option<&str>,
+        provider: &str,
+        tag: Option<&str>,
+        color: Option<&str>,
+        icon: Option<&str>,
+    ) {
+        self.accounts
+            .upsert_account(original_key, provider, tag, color, icon);
+        if !self.accounts.custom.is_empty() {
+            self.enabled = true;
+        }
+        let _ = super::usage_accounts::save_default(&self.accounts);
+        self.refresh_now();
+    }
+
+    pub(super) fn row_meta(&self, row_idx: usize) -> Option<UsageAccountMeta> {
+        let custom_pua = use_custom_pua_icons();
+        resolve_rows(self, custom_pua)
+            .into_iter()
+            .nth(row_idx)
+            .map(|row| UsageAccountMeta {
+                key: row.key,
+                provider: row.provider_id,
+                tag: row.tag.map(|(t, _)| t),
+                color_hex: format!(
+                    "#{:02x}{:02x}{:02x}",
+                    row.icon_rgb.0, row.icon_rgb.1, row.icon_rgb.2
+                ),
+                is_custom: row.is_custom,
+            })
     }
 
     pub(super) fn tick(&mut self, now: Instant) -> bool {
@@ -229,6 +315,8 @@ const CLAUDE2_TAG_RGB: (u8, u8, u8) = (212, 169, 95);
 // Codex uses a white logo, so keep its bar neutral grey.
 const CODEX_RGB: (u8, u8, u8) = (196, 196, 194);
 const ANTIGRAVITY_RGB: (u8, u8, u8) = (92, 158, 255);
+const DEEPSEEK_RGB: (u8, u8, u8) = (77, 107, 254);
+const NEAR_RGB: (u8, u8, u8) = (127, 181, 181);
 const OPENCODE_RGB: (u8, u8, u8) = (207, 207, 207);
 const CURSOR_RGB: (u8, u8, u8) = (127, 181, 181);
 const DEFAULT_RGB: (u8, u8, u8) = (176, 176, 174);
@@ -238,7 +326,8 @@ const SCOPED_RGB: (u8, u8, u8) = (178, 160, 240);
 
 fn use_custom_pua_icons() -> bool {
     !cfg!(test)
-        && (std::env::var("NUCLEONIC_CUSTOM_ICONS").as_deref() == Ok("1")
+        && (std::env::var("NUCLEON_CUSTOM_ICONS").as_deref() == Ok("1")
+            || std::env::var("NUCLEONIC_CUSTOM_ICONS").as_deref() == Ok("1")
             || std::env::var("HERDR_CUSTOM_ICONS").as_deref() == Ok("1"))
 }
 
@@ -267,20 +356,22 @@ fn provider_glyph_for(glyph: &str, custom_pua: bool) -> &str {
         )
 }
 
-fn provider_visual(provider: &str, custom_pua: bool) -> (&'static str, (u8, u8, u8)) {
+pub(super) fn provider_visual(provider: &str, custom_pua: bool) -> (&'static str, (u8, u8, u8)) {
     match provider.trim().to_ascii_lowercase().as_str() {
         "claude" | "anthropic" => (if custom_pua { "\u{f5003}" } else { "◆" }, CLAUDE_RGB),
         "codex" | "openai" => (if custom_pua { "\u{f5002}" } else { "◇" }, CODEX_RGB),
         "antigravity" | "agy" | "antigravity-cli" | "gemini" => {
             (if custom_pua { "\u{f5005}" } else { "✦" }, ANTIGRAVITY_RGB)
         }
+        "deepseek" | "dsh" | "deepseek-cli" | "deepseek-tui" | "deepcode" => ("◉", DEEPSEEK_RGB),
+        "near" | "near-ai" | "near-lab" | "nearai" => ("◈", NEAR_RGB),
         "opencode" => (if custom_pua { "\u{f5004}" } else { "◈" }, OPENCODE_RGB),
         "cursor" => ("▸", CURSOR_RGB),
         _ => ("●", DEFAULT_RGB),
     }
 }
 
-fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+pub(super) fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
     let hex = raw.trim().strip_prefix('#')?;
     if hex.len() != 6 {
         return None;
@@ -292,11 +383,170 @@ fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
 }
 
 struct AccountRow<'a> {
-    icon: &'a str,
+    key: String,
+    provider_id: String,
+    icon: String,
     icon_rgb: (u8, u8, u8),
     is_white_icon: bool,
-    tag: Option<(&'a str, (u8, u8, u8))>,
-    provider: &'a Provider,
+    tag: Option<(String, (u8, u8, u8))>,
+    is_custom: bool,
+    provider: Option<&'a Provider>,
+}
+
+fn apply_override_and_push<'a>(
+    rows: &mut Vec<AccountRow<'a>>,
+    accounts_cfg: &super::usage_accounts::UsageAccountsConfig,
+    idx: usize,
+    raw_provider: &str,
+    raw_tag: Option<&str>,
+    raw_icon: Option<&str>,
+    raw_color: Option<&str>,
+    provider_data: Option<&'a Provider>,
+    is_custom: bool,
+    custom_pua: bool,
+) {
+    let key = super::usage_accounts::canonical_account_key(raw_provider, raw_tag);
+    if !is_custom && accounts_cfg.is_hidden(&key, raw_provider) {
+        return;
+    }
+    let ov = accounts_cfg.override_for(&key);
+    let eff_provider = ov
+        .and_then(|o| o.provider.as_deref())
+        .unwrap_or(raw_provider);
+    let (default_icon, default_rgb) = provider_visual(eff_provider, custom_pua);
+    let icon = ov
+        .and_then(|o| o.icon.as_deref())
+        .or(raw_icon)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(default_icon)
+        .to_owned();
+    let icon_rgb = ov
+        .and_then(|o| o.color.as_deref())
+        .and_then(parse_hex_rgb)
+        .or_else(|| raw_color.and_then(parse_hex_rgb))
+        .unwrap_or(default_rgb);
+    let is_white_icon = ov.and_then(|o| o.color.as_deref()).is_none()
+        && raw_color.is_none()
+        && (eff_provider.eq_ignore_ascii_case("codex")
+            || eff_provider.eq_ignore_ascii_case("openai"));
+    let tag_rgb = if idx % 2 == 0 {
+        CLAUDE1_TAG_RGB
+    } else {
+        CLAUDE2_TAG_RGB
+    };
+    let eff_tag = ov
+        .and_then(|o| o.tag.as_deref())
+        .or(raw_tag)
+        .and_then(|v| {
+            let ch = v.trim().chars().next()?;
+            Some(v.trim()[..ch.len_utf8()].to_owned())
+        })
+        .map(|t| (t, tag_rgb));
+    rows.push(AccountRow {
+        key,
+        provider_id: super::usage_accounts::normalize_provider(eff_provider),
+        icon,
+        icon_rgb,
+        is_white_icon,
+        tag: eff_tag,
+        is_custom,
+        provider: provider_data,
+    });
+}
+
+fn resolve_rows<'a>(usage: &'a Usage, custom_pua: bool) -> Vec<AccountRow<'a>> {
+    let mut rows: Vec<AccountRow<'a>> = Vec::with_capacity(6);
+    if !usage.snapshot.accounts.is_empty() {
+        for (idx, account) in usage.snapshot.accounts.iter().enumerate() {
+            apply_override_and_push(
+                &mut rows,
+                &usage.accounts,
+                idx,
+                &account.provider,
+                account.tag.as_deref(),
+                account.icon.as_deref(),
+                account.color.as_deref(),
+                Some(&account.data),
+                false,
+                custom_pua,
+            );
+        }
+    } else if usage.enabled {
+        let has_claude2 = usage.snapshot.claude2.is_some();
+        apply_override_and_push(
+            &mut rows,
+            &usage.accounts,
+            0,
+            "claude",
+            has_claude2.then_some("1"),
+            None,
+            None,
+            Some(&usage.snapshot.claude),
+            false,
+            custom_pua,
+        );
+        if let Some(claude2) = usage.snapshot.claude2.as_ref() {
+            apply_override_and_push(
+                &mut rows,
+                &usage.accounts,
+                1,
+                "claude",
+                Some("2"),
+                None,
+                None,
+                Some(claude2),
+                false,
+                custom_pua,
+            );
+        }
+        apply_override_and_push(
+            &mut rows,
+            &usage.accounts,
+            2,
+            "codex",
+            None,
+            None,
+            None,
+            Some(&usage.snapshot.codex),
+            false,
+            custom_pua,
+        );
+        if let Some(agy) = usage.snapshot.antigravity.as_ref() {
+            apply_override_and_push(
+                &mut rows,
+                &usage.accounts,
+                3,
+                "antigravity",
+                None,
+                None,
+                None,
+                Some(agy),
+                false,
+                custom_pua,
+            );
+        }
+    }
+    // Append manually added accounts that are not already provided by the collector.
+    for (offset, custom) in usage.accounts.custom.iter().enumerate() {
+        let key = custom.key();
+        if rows.iter().any(|existing| existing.key == key) {
+            continue;
+        }
+        let row_idx = rows.len() + offset;
+        apply_override_and_push(
+            &mut rows,
+            &usage.accounts,
+            row_idx,
+            &custom.provider,
+            custom.tag.as_deref(),
+            custom.icon.as_deref(),
+            custom.color.as_deref(),
+            None,
+            true,
+            custom_pua,
+        );
+    }
+    rows
 }
 
 fn weekly_window(provider: &Provider) -> Option<&Window> {
@@ -364,89 +614,18 @@ pub(super) fn render(
     hits: Option<&mut ShellHitMap>,
     palette: &Palette,
 ) -> Rect {
-    if !usage.enabled || area.width < 28 {
+    let active =
+        usage.enabled || !usage.accounts.custom.is_empty() || !usage.accounts.hidden.is_empty();
+    if !active || area.width < 28 {
         return area;
     }
     let custom_pua = use_custom_pua_icons();
-    let mut rows: Vec<AccountRow<'_>> = Vec::with_capacity(6);
-    if !usage.snapshot.accounts.is_empty() {
-        for (idx, account) in usage.snapshot.accounts.iter().enumerate() {
-            let (default_icon, default_rgb) = provider_visual(&account.provider, custom_pua);
-            let icon = account
-                .icon
-                .as_deref()
-                .filter(|v| !v.is_empty())
-                .unwrap_or(default_icon);
-            let icon_rgb = account
-                .color
-                .as_deref()
-                .and_then(parse_hex_rgb)
-                .unwrap_or(default_rgb);
-            let is_white_icon = account.provider.eq_ignore_ascii_case("codex")
-                || account.provider.eq_ignore_ascii_case("openai");
-            let tag_rgb = if idx % 2 == 0 {
-                CLAUDE1_TAG_RGB
-            } else {
-                CLAUDE2_TAG_RGB
-            };
-            let tag = account
-                .tag
-                .as_deref()
-                .and_then(|v| {
-                    let ch = v.trim().chars().next()?;
-                    Some(&v.trim()[..ch.len_utf8()])
-                })
-                .map(|t| (t, tag_rgb));
-            rows.push(AccountRow {
-                icon,
-                icon_rgb,
-                is_white_icon,
-                tag,
-                provider: &account.data,
-            });
-        }
-    } else {
-        let has_claude2 = usage.snapshot.claude2.is_some();
-        let (claude_icon, _) = provider_visual("claude", custom_pua);
-        let (codex_icon, _) = provider_visual("codex", custom_pua);
-        let (agy_icon, _) = provider_visual("antigravity", custom_pua);
-        rows.push(AccountRow {
-            icon: claude_icon,
-            icon_rgb: CLAUDE_RGB,
-            is_white_icon: false,
-            tag: has_claude2.then_some(("1", CLAUDE1_TAG_RGB)),
-            provider: &usage.snapshot.claude,
-        });
-        if let Some(claude2) = usage.snapshot.claude2.as_ref() {
-            rows.push(AccountRow {
-                icon: claude_icon,
-                icon_rgb: CLAUDE_RGB,
-                is_white_icon: false,
-                tag: Some(("2", CLAUDE2_TAG_RGB)),
-                provider: claude2,
-            });
-        }
-        rows.push(AccountRow {
-            icon: codex_icon,
-            icon_rgb: CODEX_RGB,
-            is_white_icon: true,
-            tag: None,
-            provider: &usage.snapshot.codex,
-        });
-        if let Some(agy) = usage.snapshot.antigravity.as_ref() {
-            rows.push(AccountRow {
-                icon: agy_icon,
-                icon_rgb: ANTIGRAVITY_RGB,
-                is_white_icon: false,
-                tag: None,
-                provider: agy,
-            });
-        }
-    }
+    let rows = resolve_rows(usage, custom_pua);
 
     // 1 top rule (carrying "usage", banked resets, and 5h / 7d / reset headers) + 1 row per
-    // account. A per-model weekly limit sits on its account's line, not a row of its own.
-    let height = 1 + rows.len() as u16;
+    // account (or 1 subtle placeholder row when all accounts are hidden/removed).
+    let row_lines = rows.len().max(1) as u16;
+    let height = 1 + row_lines;
     if area.height < height + 8 {
         return area;
     }
@@ -458,8 +637,12 @@ pub(super) fn render(
     // Column geometry:
     //  [icon][tag] [bar............] [ m%] [ 5h] [ 7d] [reset]
     // `m%` is the per-model weekly limit; it has no header, only its colour.
-    let show_5h_col = rows.iter().any(|r| session_window(r.provider).is_some());
-    let show_scoped_col = rows.iter().any(|r| !r.provider.scoped.is_empty());
+    let show_5h_col = rows
+        .iter()
+        .any(|r| r.provider.is_some_and(|p| session_window(p).is_some()));
+    let show_scoped_col = rows
+        .iter()
+        .any(|r| r.provider.is_some_and(|p| !p.scoped.is_empty()));
     let reset_w: u16 = 5;
     let w7_w: u16 = 4;
     let w5_w: u16 = if show_5h_col { 4 } else { 0 };
@@ -486,7 +669,8 @@ pub(super) fn render(
     // otherwise subtle lowercase "usage", banked resets, and 5h / 7d / reset headers.
     let hovered_info = hovered_row
         .and_then(|idx| rows.get(idx))
-        .and_then(|row| pacing_hover_label(row.provider, usage.now, palette));
+        .and_then(|row| row.provider)
+        .and_then(|provider| pacing_hover_label(provider, usage.now, palette));
     if let Some((text, style)) = hovered_info {
         let hover_bg = ratatui::style::Color::Rgb(16, 16, 18);
         buffer.set_style(
@@ -512,7 +696,7 @@ pub(super) fn render(
         );
         put_text(buffer, panel.x + 1, panel.y, 7, " usage ", dim);
         let banked_source = rows.iter().find_map(|r| {
-            r.provider
+            r.provider?
                 .banked_resets
                 .as_ref()
                 .filter(|b| b.available_count > 0)
@@ -539,16 +723,34 @@ pub(super) fn render(
                 );
             }
         }
-        if show_5h_col {
-            put_text(buffer, w5_x + w5_w - 2, panel.y, 2, "5h", dim);
+        if !rows.is_empty() {
+            if show_5h_col {
+                put_text(buffer, w5_x + w5_w - 2, panel.y, 2, "5h", dim);
+            }
+            put_text(buffer, w7_x + w7_w - 2, panel.y, 2, "7d", dim);
+            put_text(buffer, reset_x, panel.y, reset_w, "reset", dim);
         }
-        put_text(buffer, w7_x + w7_w - 2, panel.y, 2, "7d", dim);
-        put_text(buffer, reset_x, panel.y, reset_w, "reset", dim);
     }
 
     let mut hits = hits;
     if let Some(hits) = hits.as_deref_mut() {
         hits.usage_panel = panel;
+    }
+    if rows.is_empty() {
+        let hint = if usage.accounts.hidden.is_empty() {
+            "right-click to add account"
+        } else {
+            "right-click to add or restore"
+        };
+        put_text(
+            buffer,
+            panel.x + 1,
+            panel.y + 1,
+            panel.width.saturating_sub(2),
+            hint,
+            dim,
+        );
+        return Rect::new(area.x, area.y, area.width, area.height - height);
     }
     let mut y = panel.y + 1;
     for (row_idx, row) in rows.iter().enumerate() {
@@ -561,11 +763,6 @@ pub(super) fn render(
         if let Some(bg) = row_bg {
             buffer.set_style(row_rect, Style::default().bg(bg));
         }
-        let provider = row.provider;
-        let age = usage.now.saturating_sub(provider.checked_at);
-        // Only age greys a row so transient refresh failures do not flicker the panel.
-        let stale = provider.checked_at > 0 && age > 900;
-
         let icon_color = if row.is_white_icon {
             ratatui::style::Color::White
         } else {
@@ -575,14 +772,35 @@ pub(super) fn render(
         if let Some(bg) = row_bg {
             icon_style = icon_style.bg(bg);
         }
-        put_text(buffer, icon_x, y, 1, row.icon, icon_style);
-        if let Some((tag, rgb)) = row.tag {
-            let mut tag_style = Style::default().fg(shade(rgb, 1.0));
+        put_text(buffer, icon_x, y, 1, &row.icon, icon_style);
+        if let Some((tag, rgb)) = row.tag.as_ref() {
+            let mut tag_style = Style::default().fg(shade(*rgb, 1.0));
             if let Some(bg) = row_bg {
                 tag_style = tag_style.bg(bg);
             }
             put_text(buffer, icon_x + 1, y, 1, tag, tag_style);
         }
+
+        let Some(provider) = row.provider else {
+            let mut status_style = dim;
+            if let Some(bg) = row_bg {
+                status_style = status_style.bg(bg);
+            }
+            let status = format!("{} · waiting…", row.provider_id);
+            put_text(
+                buffer,
+                bar_x,
+                y,
+                end.saturating_sub(bar_x),
+                &status,
+                status_style,
+            );
+            y += 1;
+            continue;
+        };
+        let age = usage.now.saturating_sub(provider.checked_at);
+        // Only age greys a row so transient refresh failures do not flicker the panel.
+        let stale = provider.checked_at > 0 && age > 900;
 
         let w7 = weekly_window(provider);
         let w5 = session_window(provider);
@@ -1119,5 +1337,60 @@ mod tests {
         assert!(lines[1].contains("◆") && lines[1].contains("w") && lines[1].contains("42%"));
         assert!(lines[2].contains("▸") && lines[2].contains("19%"));
         assert!(lines[3].contains("★") && lines[3].contains("11%") && lines[3].contains("33%"));
+    }
+
+    #[test]
+    fn hidden_stale_claude_accounts_are_filtered_and_custom_deepseek_renders() {
+        let now: u64 = 1_000_000;
+        let data = serde_json::json!({
+            "claude": {"checked_at": now - 7200, "windows": [{"minutes": 10080, "used_percent": 91.0, "resets_at": now + 3600}]},
+            "claude2": {"checked_at": now - 7200, "windows": [{"minutes": 10080, "used_percent": 40.0, "resets_at": now + 3600}]},
+            "codex": {"checked_at": now, "windows": [{"minutes": 10080, "used_percent": 22.0, "resets_at": now + 86400}]}
+        })
+        .to_string();
+        let mut usage = Usage {
+            enabled: true,
+            now,
+            snapshot: serde_json::from_str(&data).unwrap(),
+            ..Default::default()
+        };
+        usage.accounts.hide("claude:1");
+        usage.accounts.hide("claude:2");
+        usage
+            .accounts
+            .upsert_account(None, "deepseek", None, Some("#4d6bfe"), None);
+
+        let palette = ClientShellConfig::from_config(&Config::default()).palette;
+        let area = Rect::new(0, 0, 44, 30);
+        let mut buffer = Buffer::empty(area);
+        let rest = render(&mut buffer, area, &usage, None, None, &palette);
+        let lines: Vec<String> = (rest.bottom()..area.height)
+            .map(|y| (0..44).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "header + codex + custom deepseek: {lines:?}"
+        );
+        assert!(lines[1].contains("22%"), "codex kept: {}", lines[1]);
+        assert!(
+            lines[2].contains("◉") && lines[2].contains("deepseek"),
+            "deepseek added: {}",
+            lines[2]
+        );
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("91%") && !l.contains("40%")));
+
+        // Hiding the remaining rows still keeps a discoverable header + hint row.
+        usage.accounts.hide("codex");
+        usage.accounts.hide("deepseek");
+        let mut empty_buf = Buffer::empty(area);
+        let rest2 = render(&mut empty_buf, area, &usage, None, None, &palette);
+        let empty_lines: Vec<String> = (rest2.bottom()..area.height)
+            .map(|y| (0..44).map(|x| empty_buf[(x, y)].symbol()).collect())
+            .collect();
+        assert_eq!(empty_lines.len(), 2);
+        assert!(empty_lines[1].contains("right-click"));
     }
 }

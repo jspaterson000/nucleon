@@ -602,6 +602,13 @@ impl ClientShellState {
                     search_focused: true,
                     ..
                 }))
+                | Some(ClientShellOverlay::UsageAccountEditor(
+                    ClientUsageAccountEditorOverlay {
+                        mode: UsageAccountEditorMode::Add | UsageAccountEditorMode::Edit { .. },
+                        ..
+                    }
+                ))
+                | Some(ClientShellOverlay::QuickAsk(_))
         )
     }
 
@@ -690,6 +697,27 @@ impl ClientShellState {
                     self.record_binding(binding, outcome);
                     return None;
                 }
+                // Quick-Ask instant modal: Option+Q / Alt+Q anywhere in terminal mode.
+                if key.modifiers == KeyModifiers::ALT
+                    && matches!(key.code, KeyCode::Char('q' | 'Q'))
+                {
+                    self.open_quick_ask_overlay();
+                    outcome.repaint = true;
+                    return None;
+                }
+                // Split & Steer Harness Picker: Alt+Shift+S anywhere in terminal mode.
+                if (key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
+                    && matches!(key.code, KeyCode::Char('s' | 'S')))
+                    || (key.modifiers == KeyModifiers::ALT && key.code == KeyCode::Char('S'))
+                {
+                    self.open_harness_picker(
+                        None,
+                        super::harness_picker::HarnessPlacement::SplitRight,
+                        super::harness_picker::HarnessPairMode::SteerSibling,
+                    );
+                    outcome.repaint = true;
+                    return None;
+                }
                 // Direct single-chord triage & attention jumps for agent-first sidebar:
                 // Alt+j (Cmd+J) = next needs me / bounce back
                 // Alt+Shift+d/l/u (Cmd+Shift+D/L/U) = mark handled & advance, Later, Next
@@ -752,6 +780,22 @@ impl ClientShellState {
                     self.mode = return_mode;
                     outcome.repaint = true;
                     self.record_binding(binding, outcome);
+                    return None;
+                }
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('/') {
+                    self.mode = return_mode;
+                    self.open_quick_ask_overlay();
+                    outcome.repaint = true;
+                    return None;
+                }
+                if key.code == KeyCode::Char('S') {
+                    self.mode = return_mode;
+                    self.open_harness_picker(
+                        None,
+                        super::harness_picker::HarnessPlacement::SplitRight,
+                        super::harness_picker::HarnessPairMode::SteerSibling,
+                    );
+                    outcome.repaint = true;
                     return None;
                 }
                 if self.config.agent_first_sidebar && key.modifiers.is_empty() {

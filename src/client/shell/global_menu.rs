@@ -4,6 +4,9 @@ use super::*;
 pub(super) enum ClientGlobalMenuAction {
     Binding(crate::input::KeybindAction),
     WhatsNew,
+    QuickAsk,
+    SplitSteer,
+    ManageAccounts,
 }
 
 pub(super) fn global_menu_attention(snapshot: &ClientShellSnapshot) -> bool {
@@ -22,7 +25,26 @@ pub(super) fn global_menu_item_has_badge(
 pub(super) fn global_menu_items(
     snapshot: &ClientShellSnapshot,
 ) -> Vec<(&'static str, ClientGlobalMenuAction)> {
-    let mut items = vec![
+    global_menu_items_for_mode(snapshot, false)
+}
+
+pub(super) fn global_menu_items_for_mode(
+    snapshot: &ClientShellSnapshot,
+    agent_first: bool,
+) -> Vec<(&'static str, ClientGlobalMenuAction)> {
+    let mut items = Vec::new();
+    if agent_first {
+        items.extend([
+            ("✦ quick ask (⌥Q)", ClientGlobalMenuAction::QuickAsk),
+            ("⇄ split & steer (⌥⇧S)", ClientGlobalMenuAction::SplitSteer),
+            ("◉ manage accounts", ClientGlobalMenuAction::ManageAccounts),
+            (
+                "? cheatsheet & commands",
+                ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Help),
+            ),
+        ]);
+    }
+    items.extend([
         (
             "settings",
             ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Settings),
@@ -35,7 +57,7 @@ pub(super) fn global_menu_items(
             "reload config",
             ClientGlobalMenuAction::Binding(crate::input::KeybindAction::ReloadConfig),
         ),
-    ];
+    ]);
     if snapshot.update_available.is_some() || snapshot.latest_release_notes_available {
         items.push((
             if snapshot.update_available.is_some() {
@@ -65,10 +87,11 @@ impl ClientShellState {
     }
 
     pub(super) fn move_global_menu_selection(&mut self, delta: isize) {
+        let agent_first = self.config.agent_first_sidebar;
         let item_count = self
             .snapshot
             .as_deref()
-            .map(global_menu_items)
+            .map(|s| global_menu_items_for_mode(s, agent_first))
             .map_or(0, |items| items.len());
         let Some(ClientShellOverlay::GlobalMenu(menu)) = self.overlay.as_mut() else {
             return;
@@ -82,8 +105,9 @@ impl ClientShellState {
         index: usize,
         outcome: &mut ClientShellInput,
     ) {
+        let agent_first = self.config.agent_first_sidebar;
         let Some(action) = self.snapshot.as_deref().and_then(|snapshot| {
-            global_menu_items(snapshot)
+            global_menu_items_for_mode(snapshot, agent_first)
                 .get(index)
                 .map(|(_, action)| *action)
         }) else {
@@ -104,6 +128,13 @@ impl ClientShellState {
                 self.record_binding(crate::input::KeybindMatch::Action(binding), outcome)
             }
             ClientGlobalMenuAction::WhatsNew => self.open_release_notes(),
+            ClientGlobalMenuAction::QuickAsk => self.open_quick_ask_overlay(),
+            ClientGlobalMenuAction::SplitSteer => self.open_harness_picker(
+                None,
+                super::harness_picker::HarnessPlacement::SplitRight,
+                super::harness_picker::HarnessPairMode::SteerSibling,
+            ),
+            ClientGlobalMenuAction::ManageAccounts => self.open_usage_add_account_overlay(),
         }
         outcome.repaint = true;
     }

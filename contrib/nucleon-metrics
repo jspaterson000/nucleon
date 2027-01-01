@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Lightweight host CPU/RAM metrics publisher for Nucleonic's machines bar.
+"""Lightweight host CPU/RAM metrics publisher for Nucleon's machines bar.
 
-Populates $NUCLEONIC_HOST_METRICS_DIR (default: ~/.local/state/compute) with:
+Populates $NUCLEON_HOST_METRICS_DIR (default: ~/.local/state/compute) with:
   - self.json          Local machine snapshot
   - peer-<label>.json  Snapshots for enabled SSH machines configured in Herdr
 
@@ -9,9 +9,9 @@ Zero external dependencies (Python 3 standard library only, macOS + Linux).
 Disabled / sleeping cloud workers are skipped so polling never wakes them.
 
 Usage:
-  nucleonic-metrics sample
-  nucleonic-metrics once [--no-peers] [--peer LABEL=SSH_HOST ...]
-  nucleonic-metrics watch [--interval 10] [--no-peers] [--peer LABEL=SSH_HOST ...]
+  nucleon-metrics sample
+  nucleon-metrics once [--no-peers] [--peer LABEL=SSH_HOST ...]
+  nucleon-metrics watch [--interval 10] [--no-peers] [--peer LABEL=SSH_HOST ...]
 """
 
 from __future__ import annotations
@@ -29,7 +29,8 @@ import time
 from typing import Any
 
 METRICS_DIR = Path(
-    os.environ.get("NUCLEONIC_HOST_METRICS_DIR")
+    os.environ.get("NUCLEON_HOST_METRICS_DIR")
+    or os.environ.get("NUCLEONIC_HOST_METRICS_DIR")
     or str(Path.home() / ".local" / "state" / "compute")
 )
 HERDR_BIN = os.environ.get("HERDR_BIN_PATH", "herdr")
@@ -330,8 +331,8 @@ def publish_once(
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        prog="nucleonic-metrics",
-        description="Publish local and SSH peer CPU/RAM snapshots for Nucleonic's machines bar.",
+        prog="nucleon-metrics",
+        description="Publish local and SSH peer CPU/RAM snapshots for Nucleon's machines bar.",
     )
     sub = parser.add_subparsers(dest="cmd")
 

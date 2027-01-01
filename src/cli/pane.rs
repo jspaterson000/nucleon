@@ -22,6 +22,7 @@ pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
         "layout" => pane_layout(&args[1..]),
         "process-info" => pane_process_info(&args[1..]),
         "neighbor" => pane_neighbor(&args[1..]),
+        "siblings" => pane_siblings(&args[1..]),
         "edges" => pane_edges(&args[1..]),
         "focus" => pane_focus(&args[1..]),
         "resize" => pane_resize(&args[1..]),
@@ -196,6 +197,139 @@ fn pane_neighbor(args: &[String]) -> std::io::Result<i32> {
         id: "cli:pane:neighbor".into(),
         method: Method::PaneNeighbor(params),
     })?)
+}
+
+fn pane_siblings(args: &[String]) -> std::io::Result<i32> {
+    let mut explicit_pane: Option<String> = None;
+    let mut json_only = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--pane" => {
+                let Some(value) = args.get(index + 1) else {
+                    eprintln!("missing value for --pane");
+                    return Ok(2);
+                };
+                explicit_pane = Some(super::normalize_pane_id(value));
+                index += 2;
+            }
+            "--json" => {
+                json_only = true;
+                index += 1;
+            }
+            "help" | "--help" | "-h" => {
+                eprintln!("usage: herdr pane siblings [--pane <pane_id>] [--json]");
+                return Ok(0);
+            }
+            other => {
+                eprintln!("unknown option: {other}");
+                return Ok(2);
+            }
+        }
+    }
+
+    let caller_pane = explicit_pane
+        .or_else(|| super::target::caller_pane_id().map(|id| super::normalize_pane_id(&id)));
+    let current_resp = super::send_request(&Request {
+        id: "cli:pane:siblings:current".into(),
+        method: Method::PaneCurrent(PaneCurrentParams {
+            caller_pane_id: caller_pane,
+        }),
+    })?;
+    if current_resp.get("error").is_some() {
+        return super::print_response(&current_resp);
+    }
+    let current_pane = &current_resp["result"]["pane"];
+    let self_pane_id = current_pane["pane_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let workspace_id = current_pane["workspace_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let tab_id = current_pane["tab_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+
+    let panes_resp = super::send_request(&Request {
+        id: "cli:pane:siblings:list".into(),
+        method: Method::PaneList(PaneListParams {
+            workspace_id: Some(workspace_id.clone()),
+        }),
+    })?;
+    if panes_resp.get("error").is_some() {
+        return super::print_response(&panes_resp);
+    }
+    let agents_resp = super::send_request(&Request {
+        id: "cli:pane:siblings:agents".into(),
+        method: Method::AgentList(crate::api::schema::EmptyParams::default()),
+    })?;
+    let agents_by_pane: std::collections::HashMap<String, serde_json::Value> = agents_resp
+        ["result"]["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| Some((a["pane_id"].as_str()?.to_owned(), a.clone())))
+        .collect();
+
+    let split_origin = std::env::var("HERDR_SPLIT_ORIGIN_PANE_ID").ok();
+    let siblings: Vec<serde_json::Value> = panes_resp["result"]["panes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            p["tab_id"].as_str() == Some(tab_id.as_str())
+                && p["pane_id"].as_str() != Some(self_pane_id.as_str())
+        })
+        .map(|p| {
+            let pid = p["pane_id"].as_str().unwrap_or_default();
+            let agent = agents_by_pane.get(pid);
+            let tokens = agent.and_then(|a| a.get("tokens")).cloned();
+            serde_json::json!({
+                "pane_id": pid,
+                "workspace_id": p["workspace_id"],
+                "tab_id": p["tab_id"],
+                "label": p["label"],
+                "cwd": p["cwd"],
+                "focused": p["focused"],
+                "is_split_origin": split_origin.as_deref() == Some(pid),
+                "agent": agent.and_then(|a| a["agent"].as_str()),
+                "agent_status": agent.and_then(|a| a["agent_status"].as_str()).unwrap_or("unknown"),
+                "title": agent
+                    .and_then(|a| a["tokens"]["session_title"].as_str().or_else(|| a["title"].as_str()))
+                    .or_else(|| p["label"].as_str()),
+                "session_focus": agent.and_then(|a| a["tokens"]["session_focus"].as_str()),
+                "peer_role": agent.and_then(|a| a["tokens"]["peer_role"].as_str()),
+                "peer_target": agent.and_then(|a| a["tokens"]["peer_target"].as_str()),
+                "orch_role": agent.and_then(|a| a["tokens"]["orch_role"].as_str()),
+                "orch_parent": agent.and_then(|a| a["tokens"]["orch_parent"].as_str()),
+                "orch_task": agent.and_then(|a| a["tokens"]["orch_task"].as_str()),
+                "tokens": tokens,
+            })
+        })
+        .collect();
+
+    let payload = serde_json::json!({
+        "ok": true,
+        "result": {
+            "pane_id": self_pane_id,
+            "workspace_id": workspace_id,
+            "tab_id": tab_id,
+            "split_origin_pane_id": split_origin,
+            "siblings": siblings,
+        }
+    });
+    if json_only {
+        println!("{payload}");
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+        );
+    }
+    Ok(0)
 }
 
 fn pane_focus(args: &[String]) -> std::io::Result<i32> {

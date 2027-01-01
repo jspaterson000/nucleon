@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Example on-demand AWS EC2 wake/stop/status/forward helper for Nucleonic.
+"""Example on-demand AWS EC2 wake/stop/status/forward helper for Nucleon.
 
-Copy to ~/.local/bin/cloud-dev, chmod +x, and create ~/.config/nucleonic/wakeable.json:
+Copy to ~/.local/bin/cloud-dev, chmod +x, and create ~/.config/nucleon/wakeable.json:
 
   {
     "hosts": [
@@ -25,7 +25,11 @@ import time
 if Path('/opt/homebrew/bin').is_dir():
     os.environ['PATH'] = '/opt/homebrew/bin:' + os.environ.get('PATH', '')
 
-CFG_PATH = Path.home() / '.config/nucleonic/wakeable.json'
+CFG_PATH = (
+    Path.home() / '.config/nucleon/wakeable.json'
+    if (Path.home() / '.config/nucleon/wakeable.json').is_file()
+    else Path.home() / '.config/nucleonic/wakeable.json'
+)
 
 
 def validate_cfg(cfg):

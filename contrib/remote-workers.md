@@ -2,13 +2,13 @@
 
 Running 5–12 parallel coding agents (`claude`, `codex`, `agy`, `opencode`) rarely bottlenecks on AI inference — it bottlenecks on local CPU and RAM from parallel test runners (`vitest`, `cargo`, `tsc`), linters, and dev servers (`next dev`, `wrangler`, `vite`).
 
-Nucleonic natively federates multiple SSH hosts into one calm `Now / Next / Later` inbox, and supports **live host CPU pills**, **dynamic multi-host `─ machines ─` scaling**, and **on-demand auto-sleeping cloud workers**.
+Nucleon natively federates multiple SSH hosts into one calm `Now / Next / Later` inbox, and supports **live host CPU pills**, **dynamic multi-host `─ machines ─` scaling**, and **on-demand auto-sleeping cloud workers**.
 
 ---
 
 ## 1. Live Host CPU Pills (`─ machines ─`)
 
-When host metric snapshots exist in `$NUCLEONIC_HOST_METRICS_DIR` (defaults to `~/.local/state/compute`), Nucleonic displays a compact, right-aligned CPU% indicator next to each machine's online dot:
+When host metric snapshots exist in `$NUCLEON_HOST_METRICS_DIR` (defaults to `~/.local/state/compute`), Nucleon displays a compact, right-aligned CPU% indicator next to each machine's online dot:
 
 - Muted grey when calm (`0%`–`74%`)
 - Amber when warm (`≥75%` CPU, `<20%` free RAM, or memory pressure `1`)
@@ -16,27 +16,27 @@ When host metric snapshots exist in `$NUCLEONIC_HOST_METRICS_DIR` (defaults to `
 
 Snapshots are read directly from disk (cached every 2 s, zero subprocesses or network calls on the UI thread). If the directory does not exist, the sidebar omits the pills with zero overhead.
 
-### Quick Start with `contrib/nucleonic-metrics`
+### Quick Start with `contrib/nucleon-metrics`
 
-`contrib/nucleonic-metrics` is a zero-dependency Python 3 helper (installed into `~/.local/bin/nucleonic-metrics` by `contrib/install.sh`) that populates `self.json` locally (macOS & Linux) and polls **enabled** SSH machines in parallel without ever waking disabled/sleeping cloud workers:
+`contrib/nucleon-metrics` is a zero-dependency Python 3 helper (installed into `~/.local/bin/nucleon-metrics` by `contrib/install.sh`) that populates `self.json` locally (macOS & Linux) and polls **enabled** SSH machines in parallel without ever waking disabled/sleeping cloud workers:
 
 ```bash
 # Test local sampling
-nucleonic-metrics sample
+nucleon-metrics sample
 
 # Run in the background (or via launchd / systemd --user)
-nucleonic-metrics watch --interval 10
+nucleon-metrics watch --interval 10
 ```
 
-If a remote host already updates its own `~/.local/state/compute/self.json`, `nucleonic-metrics` reuses it directly; otherwise it samples `/proc/stat` and `/proc/meminfo` over SSH.
+If a remote host already updates its own `~/.local/state/compute/self.json`, `nucleon-metrics` reuses it directly; otherwise it samples `/proc/stat` and `/proc/meminfo` over SSH.
 
 ### JSON Schema
 
-- **Local host:** `$NUCLEONIC_HOST_METRICS_DIR/self.json`
+- **Local host:** `$NUCLEON_HOST_METRICS_DIR/self.json`
   ```json
   { "ts_ms": 1760000000000, "cpu": 0.24, "mem_free": 68.0, "mem_pressure": 0 }
   ```
-- **Remote host `<label>`:** `$NUCLEONIC_HOST_METRICS_DIR/peer-<label>.json`
+- **Remote host `<label>`:** `$NUCLEON_HOST_METRICS_DIR/peer-<label>.json`
   ```json
   {
     "recv_ms": 1760000000000,
@@ -52,9 +52,9 @@ Readings older than 60 seconds are treated as stale and hidden.
 
 If you pair your laptop with an on-demand cloud VM (for example an AWS EC2 `m7a.2xlarge` or `c7g.2xlarge` that stops itself when idle so you pay `$0/hr` overnight):
 
-1. **Mark the host as wakeable** so Nucleonic shows a quiet muted `sleeping ○` status instead of `reconnecting` whenever it is powered down:
-   - Set `NUCLEONIC_SLEEPING_HOSTS=cloud-dev` (comma-separated), **or**
-   - Create `~/.config/nucleonic/wakeable.json`:
+1. **Mark the host as wakeable** so Nucleon shows a quiet muted `sleeping ○` status instead of `reconnecting` whenever it is powered down:
+   - Set `NUCLEON_SLEEPING_HOSTS=cloud-dev` (comma-separated), **or**
+   - Create `~/.config/nucleon/wakeable.json`:
      ```json
      {
        "hosts": [
@@ -68,7 +68,7 @@ If you pair your laptop with an on-demand cloud VM (for example an AWS EC2 `m7a.
        ]
      }
      ```
-2. **Use `contrib/nucleonic-launch`** (bound to `Cmd+N` / `Alt+N`) and customize `contrib/nucleonic-cloud-wake.example` to wake the VM on demand (~15–30 s on EC2) and re-enable it in Herdr automatically.
+2. **Use `contrib/nucleon-launch`** (bound to `Cmd+N` / `Alt+N`) and customize `contrib/nucleon-cloud-wake.example` to wake the VM on demand (~15–30 s on EC2) and re-enable it in Herdr automatically.
 3. **Keep zero public inbound ports:** connect over a private overlay (Tailscale or Cloudflare Tunnel + WARP) with an empty cloud security group and `ufw default deny incoming`.
 
 ### Auto-Sleep Idle Timer (Systemd Example)
@@ -110,10 +110,10 @@ Schedule with a 5-minute systemd timer (`OnBootSec=5min`, `OnUnitActiveSec=5min`
 
 ### Security Checklist for Cloud Workers
 
-- **Restrict config permissions:** `chmod 600 ~/.config/nucleonic/wakeable.json` (and keep `wakeable.json` strictly local — never commit it).
+- **Restrict config permissions:** `chmod 600 ~/.config/nucleon/wakeable.json` (and keep `wakeable.json` strictly local — never commit it).
 - **Least-privilege AWS IAM:** Scope the laptop IAM user/role strictly to `ec2:DescribeInstances`, `ec2:StartInstances`, and `ec2:StopInstances` on your single worker instance ARN. Do not place AWS credentials on the cloud worker itself.
 - **No public inbound ports:** Connect over a private overlay (Tailscale or Cloudflare Tunnel + WARP) with an empty cloud inbound security group and `ufw default deny incoming`.
-- **Loopback-only port forwarding:** `contrib/nucleonic-cloud-wake.example forward` binds strictly to `127.0.0.1` so remote dev servers are never exposed on your LAN.
+- **Loopback-only port forwarding:** `contrib/nucleon-cloud-wake.example forward` binds strictly to `127.0.0.1` so remote dev servers are never exposed on your LAN.
 
 ---
 

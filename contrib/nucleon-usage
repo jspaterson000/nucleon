@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Versatile, ToS-safe usage collector for Nucleonic's sidebar usage panel.
+"""Versatile, ToS-safe usage collector for Nucleon's sidebar usage panel.
 
-Outputs JSON matching Nucleonic's dynamic `accounts` schema:
+Outputs JSON matching Nucleon's dynamic `accounts` schema:
   {
     "accounts": [
       {
@@ -21,18 +21,18 @@ Outputs JSON matching Nucleonic's dynamic `accounts` schema:
 
 Supported data sources (all documented / local — no credential scraping):
   1. Codex CLI local app-server (`codex app-server`, `account/rateLimits/read`)
-  2. Claude Code `statusLine` hook (`nucleonic-usage --claude-status [tag]`)
+  2. Claude Code `statusLine` hook (`nucleon-usage --claude-status [tag]`)
   3. Antigravity CLI (`agy -p /quota --output-format json`: no turns, no tokens)
-  4. Custom provider JSON drop-ins in `~/.cache/nucleonic/usage.d/*.json`
+  4. Custom provider JSON drop-ins in `~/.cache/nucleon/usage.d/*.json`
 
 Environment variables:
-  NUCLEONIC_USAGE_PROVIDERS   Comma-separated allowlist (e.g. "claude,codex").
+  NUCLEON_USAGE_PROVIDERS     Comma-separated allowlist (e.g. "claude,codex").
                               Default: auto-include any detected or drop-in source.
-  NUCLEONIC_USAGE_CACHE_DIR   Cache directory (default: ~/.cache/nucleonic).
-  NUCLEONIC_USAGE_TTL         Cache freshness in seconds (default: 60).
-  NUCLEONIC_USAGE_COLORS      Bar colours, e.g. "claude=#6db08d,codex=#c4c4c2".
-                              Set it in ~/.config/nucleonic/env to keep it across updates.
-  NUCLEONIC_STATUSLINE_ECHO   Set to "1" to echo compact percentages on stdout in
+  NUCLEON_USAGE_CACHE_DIR     Cache directory (default: ~/.cache/nucleon).
+  NUCLEON_USAGE_TTL           Cache freshness in seconds (default: 60).
+  NUCLEON_USAGE_COLORS        Bar colours, e.g. "claude=#6db08d,codex=#c4c4c2".
+                              Set it in ~/.config/nucleon/env to keep it across updates.
+  NUCLEON_STATUSLINE_ECHO     Set to "1" to echo compact percentages on stdout in
                               `--claude-status` mode.
 """
 
@@ -52,8 +52,9 @@ from pathlib import Path
 from typing import Any
 
 CACHE_DIR = Path(
-    os.environ.get("NUCLEONIC_USAGE_CACHE_DIR")
-    or Path.home() / ".cache" / "nucleonic"
+    os.environ.get("NUCLEON_USAGE_CACHE_DIR")
+    or os.environ.get("NUCLEONIC_USAGE_CACHE_DIR")
+    or Path.home() / ".cache" / "nucleon"
 )
 DROPIN_DIR = CACHE_DIR / "usage.d"
 CODEX_CACHE = CACHE_DIR / "usage-codex.json"
@@ -62,6 +63,12 @@ ANTIGRAVITY_LOCK = CACHE_DIR / "usage-antigravity.lock"
 # `agy` needs several seconds to start, so it refreshes in the background.
 ANTIGRAVITY_TTL = 300
 ANTIGRAVITY_TIMEOUT = 25
+DEEPSEEK_CACHE = CACHE_DIR / "usage-deepseek.json"
+ACCOUNTS_CONFIG = Path(
+    os.environ.get("NUCLEON_USAGE_ACCOUNTS_PATH")
+    or os.environ.get("NUCLEONIC_USAGE_ACCOUNTS_PATH")
+    or Path.home() / ".config" / "nucleon" / "usage-accounts.json"
+)
 
 
 def safe_int(value: Any, default: int) -> int:
@@ -71,7 +78,13 @@ def safe_int(value: Any, default: int) -> int:
         return default
 
 
-DEFAULT_TTL = max(10, safe_int(os.environ.get("NUCLEONIC_USAGE_TTL", "60"), 60))
+DEFAULT_TTL = max(
+    10,
+    safe_int(
+        os.environ.get("NUCLEON_USAGE_TTL") or os.environ.get("NUCLEONIC_USAGE_TTL") or "60",
+        60,
+    ),
+)
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
@@ -171,7 +184,7 @@ def handle_claude_status_hook(account_tag: str = "") -> int:
             entry["tag"] = safe_tag[:1]
         atomic_write_json(CACHE_DIR / filename, entry)
 
-    if os.environ.get("NUCLEONIC_STATUSLINE_ECHO") == "1" and windows:
+    if (os.environ.get("NUCLEON_STATUSLINE_ECHO") or os.environ.get("NUCLEONIC_STATUSLINE_ECHO")) == "1" and windows:
         parts = [f"{int(round(w['used_percent']))}%" for w in windows[:2]]
         sys.stdout.write(" · ".join(parts) + "\n")
     return 0
@@ -197,7 +210,7 @@ def read_codex_app_server(timeout_s: float = 4.0) -> dict[str, Any] | None:
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "clientInfo": {"name": "nucleonic-usage", "version": "0.1.0"}
+                    "clientInfo": {"name": "nucleon-usage", "version": "0.2.0"}
                 },
             },
             {"jsonrpc": "2.0", "method": "initialized", "params": {}},
@@ -393,7 +406,8 @@ def collect_antigravity(now: int) -> dict[str, Any] | None:
 
 def configured_colors() -> dict[str, str]:
     out: dict[str, str] = {}
-    for part in os.environ.get("NUCLEONIC_USAGE_COLORS", "").split(","):
+    raw = os.environ.get("NUCLEON_USAGE_COLORS") or os.environ.get("NUCLEONIC_USAGE_COLORS") or ""
+    for part in raw.split(","):
         provider, _, color = part.partition("=")
         if re.fullmatch(r"#[0-9a-fA-F]{6}", color.strip()):
             out[provider.strip().lower()] = color.strip()
@@ -455,7 +469,11 @@ def collect_dropins() -> list[dict[str, Any]]:
 
 
 def parse_provider_allowlist() -> set[str] | None:
-    raw = os.environ.get("NUCLEONIC_USAGE_PROVIDERS", "").strip()
+    raw = (
+        os.environ.get("NUCLEON_USAGE_PROVIDERS")
+        or os.environ.get("NUCLEONIC_USAGE_PROVIDERS")
+        or ""
+    ).strip()
     if not raw:
         return None
     items = {part.strip().lower() for part in raw.split(",") if part.strip()}
@@ -469,40 +487,148 @@ def claude_hook_is_linked() -> bool:
             continue
         sl = settings.get("statusLine")
         cmd = sl if isinstance(sl, str) else (sl.get("command") if isinstance(sl, dict) else "")
-        if isinstance(cmd, str) and ("nucleonic-usage" in cmd or "herdr-usage" in cmd):
+        if isinstance(cmd, str) and (
+            "nucleon-usage" in cmd or "nucleonic-usage" in cmd or "herdr-usage" in cmd
+        ):
             return True
     return False
+
+
+def load_hidden_accounts() -> set[str]:
+    cfg = read_json(ACCOUNTS_CONFIG)
+    if not isinstance(cfg, dict):
+        cfg = read_json(Path.home() / ".config" / "nucleonic" / "usage-accounts.json")
+    if not isinstance(cfg, dict):
+        return set()
+    raw = cfg.get("hidden")
+    if not isinstance(raw, list):
+        return set()
+    return {str(item).strip().lower() for item in raw if str(item).strip()}
+
+
+def is_hidden_account(hidden: set[str], provider: str, tag: str | None = None) -> bool:
+    prov = provider.strip().lower()
+    if prov in hidden:
+        return True
+    if tag:
+        key = f"{prov}:{tag.strip().lower()[:1]}"
+        if key in hidden:
+            return True
+    return False
+
+
+def resolve_deepseek_api_key() -> str | None:
+    env_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    auth_path = Path.home() / ".local" / "share" / "opencode" / "auth.json"
+    auth = read_json(auth_path)
+    if isinstance(auth, dict):
+        ds = auth.get("deepseek")
+        if isinstance(ds, dict) and isinstance(ds.get("key"), str) and ds["key"].strip():
+            return ds["key"].strip()
+    return None
+
+
+def collect_deepseek(now: int) -> dict[str, Any] | None:
+    import urllib.error
+    import urllib.request
+
+    cached = read_json(DEEPSEEK_CACHE)
+    if (
+        isinstance(cached, dict)
+        and cached.get("status")
+        and now - safe_int(cached.get("checked_at"), 0) < max(DEFAULT_TTL, 120)
+    ):
+        return cached
+
+    api_key = resolve_deepseek_api_key()
+    if not api_key:
+        return cached if isinstance(cached, dict) and cached.get("status") else None
+
+    req = urllib.request.Request(
+        "https://api.deepseek.com/user/balance",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (OSError, ValueError, urllib.error.URLError):
+        return cached if isinstance(cached, dict) and cached.get("status") else None
+
+    infos = payload.get("balance_infos") if isinstance(payload, dict) else None
+    if not isinstance(infos, list) or not infos:
+        return None
+    primary = next(
+        (item for item in infos if isinstance(item, dict) and item.get("currency") == "USD"),
+        infos[0] if isinstance(infos[0], dict) else None,
+    )
+    if not isinstance(primary, dict):
+        return None
+    currency = str(primary.get("currency") or "USD")
+    total = str(primary.get("total_balance") or "0")
+    symbol = "$" if currency == "USD" else f"{currency} "
+    entry: dict[str, Any] = {
+        "provider": "deepseek",
+        "color": "#4d6bfe",
+        "status": f"balance {symbol}{total}",
+        "checked_at": now,
+        "windows": [],
+    }
+    try:
+        atomic_write_json(DEEPSEEK_CACHE, entry)
+    except OSError:
+        pass
+    return entry
 
 
 def collect_snapshot() -> dict[str, Any]:
     now = int(time.time())
     allow = parse_provider_allowlist()
+    hidden = load_hidden_accounts()
     accounts: list[dict[str, Any]] = []
 
     if allow is None or "claude" in allow:
-        claude_entries = collect_claude_caches()
+        claude_entries = [
+            e
+            for e in collect_claude_caches()
+            if not is_hidden_account(hidden, "claude", e.get("tag"))
+        ]
         if claude_entries:
             accounts.extend(claude_entries)
-        elif allow is not None and "claude" in allow:
+        elif (
+            allow is not None
+            and "claude" in allow
+            and not is_hidden_account(hidden, "claude")
+        ):
             status = "waiting…" if claude_hook_is_linked() else "run setup"
             accounts.append({"provider": "claude", "status": status, "windows": []})
 
-    if allow is None or "codex" in allow:
+    if (allow is None or "codex" in allow) and not is_hidden_account(hidden, "codex"):
         codex_entry = collect_codex(now)
         if codex_entry:
             accounts.append(codex_entry)
         elif allow is not None and "codex" in allow and shutil.which("codex"):
             accounts.append({"provider": "codex", "status": "missing", "windows": []})
 
-    if allow is None or "antigravity" in allow:
+    if (allow is None or "antigravity" in allow) and not is_hidden_account(hidden, "antigravity"):
         antigravity_entry = collect_antigravity(now)
         if antigravity_entry:
             accounts.append(antigravity_entry)
 
+    if (allow is None or "deepseek" in allow) and not is_hidden_account(hidden, "deepseek"):
+        ds_entry = collect_deepseek(now)
+        if ds_entry:
+            accounts.append(ds_entry)
+
     for entry in collect_dropins():
-        # Always show explicit user drop-ins from ~/.cache/nucleonic/usage.d/*.json.
-        accounts = [a for a in accounts if a["provider"] != entry["provider"] or entry.get("tag")]
-        accounts.append(entry)
+        if not is_hidden_account(hidden, entry.get("provider", ""), entry.get("tag")):
+            accounts = [a for a in accounts if a["provider"] != entry["provider"] or entry.get("tag")]
+            accounts.append(entry)
 
     colors = configured_colors()
     for entry in accounts:
@@ -533,20 +659,20 @@ def write_sample_dropin(provider: str) -> int:
 
 def print_help() -> None:
     print(
-        """nucleonic-usage — versatile usage collector for Nucleonic
+        """nucleon-usage — versatile usage collector for Nucleon
 
 Usage:
-  nucleonic-usage                       Print usage snapshot JSON to stdout
-  nucleonic-usage --claude-status [TAG] Read Claude Code statusLine JSON from stdin
-  nucleonic-usage --sample <PROVIDER>   Write a sample drop-in to ~/.cache/nucleonic/usage.d/
-  nucleonic-usage --help                Show this help
+  nucleon-usage                       Print usage snapshot JSON to stdout
+  nucleon-usage --claude-status [TAG] Read Claude Code statusLine JSON from stdin
+  nucleon-usage --sample <PROVIDER>   Write a sample drop-in to ~/.cache/nucleon/usage.d/
+  nucleon-usage --help                Show this help
 
 Sources:
   • Codex:   local `codex app-server` (account/rateLimits/read)
-  • Claude:  Claude Code `statusLine` hook (`nucleonic-usage --claude-status`)
+  • Claude:  Claude Code `statusLine` hook (`nucleon-usage --claude-status`)
              Chain with an existing statusLine (POSIX sh):
-               sh -c 'in=$(cat); printf "%s" "$in" | nucleonic-usage --claude-status; printf "%s" "$in" | your-statusline'
-  • Custom:  drop any *.json file into ~/.cache/nucleonic/usage.d/
+               sh -c 'in=$(cat); printf "%s" "$in" | nucleon-usage --claude-status; printf "%s" "$in" | your-statusline'
+  • Custom:  drop any *.json file into ~/.cache/nucleon/usage.d/
 """
     )
 

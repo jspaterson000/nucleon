@@ -338,6 +338,7 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
                 state.hits.global_launcher,
                 menu,
                 snapshot,
+                state.config.agent_first_sidebar,
                 &state.config.palette,
             ),
             _ => render::render_client_overlay(

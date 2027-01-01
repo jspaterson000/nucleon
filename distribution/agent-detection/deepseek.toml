@@ -1,0 +1,53 @@
+id = "deepseek"
+version = "2027.01.01.1"
+min_engine_version = 1
+updated_at = "2027-01-01T00:00:00Z"
+aliases = ["dsh", "deepseek-cli", "deepseek-tui", "deepcode", "near", "near-lab", "near-mac"]
+
+# DeepSeek Harness (dsh / dsh-tui / deepseek-tui / deepcode) and near-lab approval,
+# working, and idle screen signals. Every blocker rule requires explicit paired UI
+# controls so ordinary transcript prose never false-triggers Blocked.
+
+[[rules]]
+id = "near_lab_approval_blocked"
+state = "blocked"
+priority = 320
+region = "bottom_non_empty_lines(8)"
+visible_blocker = true
+any = [
+  { contains = ["[y]es / [n]o"], any = [{ contains = ["allow"] }, { contains = ["approve"] }, { contains = ["domain"] }, { contains = ["command"] }] },
+  { contains = ["Approve command?"], any = [{ contains = ["[y]"] }, { contains = ["[a]"] }] },
+  { contains = ["Allow network"], any = [{ contains = ["[y]"] }, { contains = ["[n]"] }] },
+]
+
+[[rules]]
+id = "tool_approval_blocked"
+state = "blocked"
+priority = 300
+region = "bottom_non_empty_lines(8)"
+visible_blocker = true
+any = [
+  { contains = ["Permission required"], any = [{ contains = ["Allow"] }, { contains = ["Deny"] }, { contains = ["Reject"] }] },
+  { contains = ["Approve", "Reject"], any = [{ contains = ["Enter"] }, { contains = ["Esc"] }] },
+  { contains = ["Allow once"], any = [{ contains = ["Allow always"] }, { contains = ["Deny"] }] },
+]
+
+[[rules]]
+id = "interrupt_hint_working"
+state = "working"
+priority = 110
+region = "bottom_non_empty_lines(4)"
+visible_working = true
+any = [
+  { contains = ["esc to interrupt"] },
+  { contains = ["ctrl+c to cancel"] },
+  { contains = ["esc to cancel"] },
+]
+
+[[rules]]
+id = "spinner_working"
+state = "working"
+priority = 100
+region = "bottom_non_empty_lines(10)"
+visible_working = true
+line_regex = ['^\s*[\u2801-\u28FF]+\s+\S']

@@ -66,6 +66,7 @@ impl ClientContextMenuOverlay {
                 items.extend([
                     item("Split right", Action::SplitRight),
                     item("Split down", Action::SplitDown),
+                    item("Split & launch harness…", Action::SplitLaunchHarness),
                     item("Zoom", Action::Zoom),
                     item(
                         if *right_click_passthrough {
@@ -85,6 +86,7 @@ impl ClientContextMenuOverlay {
                 lane,
                 is_done,
                 retire,
+                is_orchestrator,
                 ..
             } => {
                 use super::triage::AgentLane;
@@ -102,6 +104,13 @@ impl ClientContextMenuOverlay {
                 if *is_done {
                     items.push(item("Mark handled", Action::AgentMarkHandled));
                 }
+                items.push(item("Split & steer with harness…", Action::AgentSplitSteer));
+                items.push(item("Spawn worker…", Action::AgentSpawnWorker));
+                items.push(if *is_orchestrator {
+                    item("Clear Orchestrator role", Action::AgentClearOrchestrator)
+                } else {
+                    item("Set as Orchestrator", Action::AgentSetOrchestrator)
+                });
                 if retire.is_some() {
                     items.push(item("Remove merged worktree", Action::AgentRemoveWorktree));
                 }
@@ -117,11 +126,143 @@ impl ClientContextMenuOverlay {
                 items.push(item("Close session", Action::AgentClose));
                 items
             }
+            ClientContextMenuTarget::UsageAccount {
+                is_custom,
+                has_hidden,
+                ..
+            } => {
+                let mut items = vec![
+                    item("Edit account…", Action::UsageEditAccount),
+                    item(
+                        if *is_custom {
+                            "Remove account"
+                        } else {
+                            "Hide / Remove account"
+                        },
+                        Action::UsageRemoveAccount,
+                    ),
+                    item("Add account…", Action::UsageAddAccount),
+                ];
+                if *has_hidden {
+                    items.push(item("Restore hidden accounts…", Action::UsageRestoreHidden));
+                }
+                items.extend([
+                    item("Refresh now", Action::UsageRefresh),
+                    item("Open telemetry", Action::UsageOpenTelemetry),
+                ]);
+                items
+            }
+            ClientContextMenuTarget::UsagePanel { has_hidden } => {
+                let mut items = vec![item("Add account…", Action::UsageAddAccount)];
+                if *has_hidden {
+                    items.push(item("Restore hidden accounts…", Action::UsageRestoreHidden));
+                }
+                items.extend([
+                    item("Refresh now", Action::UsageRefresh),
+                    item("Open telemetry", Action::UsageOpenTelemetry),
+                ]);
+                items
+            }
         }
     }
 }
 
 impl ClientShellState {
+    pub(super) fn open_usage_row_context_menu(&mut self, row_idx: usize, x: u16, y: u16) {
+        let Some(meta) = self.usage.row_meta(row_idx) else {
+            self.open_usage_panel_context_menu(x, y);
+            return;
+        };
+        let has_hidden = !self.usage.accounts.hidden.is_empty();
+        self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            target: ClientContextMenuTarget::UsageAccount {
+                key: meta.key,
+                provider: meta.provider,
+                tag: meta.tag,
+                color_hex: meta.color_hex,
+                is_custom: meta.is_custom,
+                has_hidden,
+            },
+            x,
+            y,
+            highlighted: 0,
+        }));
+    }
+
+    pub(super) fn open_usage_panel_context_menu(&mut self, x: u16, y: u16) {
+        let has_hidden = !self.usage.accounts.hidden.is_empty();
+        self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            target: ClientContextMenuTarget::UsagePanel { has_hidden },
+            x,
+            y,
+            highlighted: 0,
+        }));
+    }
+
+    pub(super) fn open_usage_add_account_overlay(&mut self) {
+        let default = &super::usage_accounts::PROVIDER_PRESETS[0];
+        self.overlay = Some(ClientShellOverlay::UsageAccountEditor(
+            ClientUsageAccountEditorOverlay {
+                mode: UsageAccountEditorMode::Add,
+                provider: TextEditor::new(default.id, true),
+                tag: TextEditor::default(),
+                color: TextEditor::new(default.color_hex, false),
+                focused_field: 0,
+            },
+        ));
+    }
+
+    pub(super) fn open_usage_edit_account_overlay(
+        &mut self,
+        original_key: String,
+        provider: String,
+        tag: Option<String>,
+        color_hex: String,
+    ) {
+        self.overlay = Some(ClientShellOverlay::UsageAccountEditor(
+            ClientUsageAccountEditorOverlay {
+                mode: UsageAccountEditorMode::Edit { original_key },
+                provider: TextEditor::new(&provider, false),
+                tag: TextEditor::new(tag.as_deref().unwrap_or_default(), false),
+                color: TextEditor::new(&color_hex, false),
+                focused_field: 0,
+            },
+        ));
+    }
+
+    pub(super) fn open_usage_restore_hidden_overlay(&mut self) {
+        let items = self.usage.accounts.hidden.clone();
+        if items.is_empty() {
+            return;
+        }
+        self.overlay = Some(ClientShellOverlay::UsageAccountEditor(
+            ClientUsageAccountEditorOverlay {
+                mode: UsageAccountEditorMode::RestoreHidden { items, selected: 0 },
+                provider: TextEditor::default(),
+                tag: TextEditor::default(),
+                color: TextEditor::default(),
+                focused_field: 0,
+            },
+        ));
+    }
+
+    fn open_usage_telemetry(&mut self, outcome: &mut ClientShellInput) {
+        if let Some(command) = self
+            .config
+            .keybinds
+            .keybinds
+            .custom_commands
+            .iter()
+            .find(|cmd| {
+                cmd.command.contains("herdr-telemetry")
+                    || cmd.command.contains("nucleon-telemetry")
+                    || cmd.command.contains("nucleonic-telemetry")
+            })
+            .cloned()
+        {
+            self.record_binding(crate::input::KeybindMatch::Command(command), outcome);
+        }
+    }
     pub(super) fn open_workspace_context_menu(&mut self, workspace_id: String, x: u16, y: u16) {
         let Some(snapshot) = self.snapshot.as_deref() else {
             return;
@@ -229,6 +370,7 @@ impl ClientShellState {
         .map(|(worktree, branch)| (worktree.to_owned(), branch.to_owned()));
         let state_change_seq = agent.state_change_seq;
         let workspace_id = agent.workspace_id.clone();
+        let is_orchestrator = token("orch_role") == Some("orchestrator");
         self.hovered_agent_note = None;
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
             target: ClientContextMenuTarget::Agent {
@@ -243,6 +385,7 @@ impl ClientShellState {
                 is_done,
                 state_change_seq,
                 retire,
+                is_orchestrator,
             },
             x,
             y,
@@ -696,6 +839,49 @@ impl ClientShellState {
                 action,
                 outcome,
             ),
+            ClientContextMenuTarget::UsageAccount {
+                key,
+                provider,
+                tag,
+                color_hex,
+                ..
+            } => match action {
+                ClientContextMenuAction::UsageEditAccount => {
+                    self.open_usage_edit_account_overlay(key, provider, tag, color_hex);
+                }
+                ClientContextMenuAction::UsageRemoveAccount => {
+                    self.usage.hide_account(&key);
+                    self.hovered_usage_row = None;
+                }
+                ClientContextMenuAction::UsageAddAccount => {
+                    self.open_usage_add_account_overlay();
+                }
+                ClientContextMenuAction::UsageRestoreHidden => {
+                    self.open_usage_restore_hidden_overlay();
+                }
+                ClientContextMenuAction::UsageRefresh => {
+                    self.usage.refresh_now();
+                }
+                ClientContextMenuAction::UsageOpenTelemetry => {
+                    self.open_usage_telemetry(outcome);
+                }
+                _ => {}
+            },
+            ClientContextMenuTarget::UsagePanel { .. } => match action {
+                ClientContextMenuAction::UsageAddAccount => {
+                    self.open_usage_add_account_overlay();
+                }
+                ClientContextMenuAction::UsageRestoreHidden => {
+                    self.open_usage_restore_hidden_overlay();
+                }
+                ClientContextMenuAction::UsageRefresh => {
+                    self.usage.refresh_now();
+                }
+                ClientContextMenuAction::UsageOpenTelemetry => {
+                    self.open_usage_telemetry(outcome);
+                }
+                _ => {}
+            },
         }
         outcome.repaint = true;
     }
@@ -801,6 +987,38 @@ impl ClientShellState {
                 self.mark_session_companions_handled(&endpoint_id, &pane_id);
                 self.sync_triage_metadata(&endpoint_id, &pane_id, &entry, outcome);
             }
+            ClientContextMenuAction::AgentSplitSteer => {
+                if endpoint_id == self.active_endpoint_id {
+                    self.open_harness_picker(
+                        Some(pane_id),
+                        super::harness_picker::HarnessPlacement::SplitRight,
+                        super::harness_picker::HarnessPairMode::SteerSibling,
+                    );
+                } else {
+                    self.set_endpoint_error(
+                        "Switch to that machine first to split & steer its pane",
+                    );
+                }
+            }
+            ClientContextMenuAction::AgentSpawnWorker => {
+                if endpoint_id == self.active_endpoint_id {
+                    self.open_harness_picker(
+                        Some(pane_id),
+                        super::harness_picker::HarnessPlacement::NewWorkspace,
+                        super::harness_picker::HarnessPairMode::OrchestratorWorker,
+                    );
+                } else {
+                    self.set_endpoint_error(
+                        "Switch to that machine first to spawn a worker for this session",
+                    );
+                }
+            }
+            ClientContextMenuAction::AgentSetOrchestrator => {
+                self.toggle_orchestrator_role(&endpoint_id, &pane_id, true, outcome);
+            }
+            ClientContextMenuAction::AgentClearOrchestrator => {
+                self.toggle_orchestrator_role(&endpoint_id, &pane_id, false, outcome);
+            }
             ClientContextMenuAction::AgentMoveNow => {
                 let entry = self
                     .triage
@@ -825,12 +1043,7 @@ impl ClientShellState {
                 }
             }
             ClientContextMenuAction::AgentClose => {
-                self.request_workspace_close_on_endpoint(
-                    endpoint_id,
-                    workspace_id,
-                    None,
-                    outcome,
-                );
+                self.request_workspace_close_on_endpoint(endpoint_id, workspace_id, None, outcome);
             }
             _ => {}
         }
@@ -1044,6 +1257,13 @@ impl ClientShellState {
                         env: Default::default(),
                     }),
                     outcome,
+                );
+            }
+            ClientContextMenuAction::SplitLaunchHarness => {
+                self.open_harness_picker(
+                    Some(pane_id),
+                    super::harness_picker::HarnessPlacement::SplitRight,
+                    super::harness_picker::HarnessPairMode::SteerSibling,
                 );
             }
             ClientContextMenuAction::Zoom => self.push_endpoint_method(

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Metadata, model-badge, high-level header, and live focus publisher for Nucleonic.
+"""Metadata, model-badge, high-level header, and live focus publisher for Nucleon.
 
 Polls `herdr api snapshot` and publishes pane metadata tokens via
 `pane report-metadata`:
-  - `agent_icon`:    provider glyph (crisp Unicode by default, or PUA with NUCLEONIC_CUSTOM_ICONS=1)
+  - `agent_icon`:    provider glyph (crisp Unicode by default, or PUA with NUCLEON_CUSTOM_ICONS=1)
   - `model`:         short public model label (e.g. "opus", "sonnet", "gpt-5.4", "gemini-2.5")
   - `session_title`: high-level 2-3 word umbrella header (respects right-click Rename/Re-title)
   - `session_focus`: optional 3-5 word macro phase caption beyond the header (manual notes override it)
@@ -11,13 +11,13 @@ Polls `herdr api snapshot` and publishes pane metadata tokens via
 Privacy:
   - Runs 100% locally by default using a fast mtime-cached Session Dossier extractor.
   - Opt-in joint LLM synthesis (Header + Focus in one structured call with Sonnet -> Haiku ->
-    Codex ephemeral fallback) runs only when `NUCLEONIC_NAME_LLM=1`.
+    Codex ephemeral fallback) runs only when `NUCLEON_NAME_LLM=1`.
 
 Claude Code's own session title is used when the transcript has one. Claude Code does not
 write titles when `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` is set; the local heuristic applies then.
 
 Run once with `--once`, continuously (default), or with `--ensure` to start one background
-copy if none is running. The `nucleonic` launcher calls `--ensure`. The background copy
+copy if none is running. The `nucleon` launcher calls `--ensure`. The background copy
 reloads itself after an update and exits when the server has been gone for two minutes.
 """
 
@@ -34,17 +34,19 @@ from pathlib import Path
 from typing import Any
 
 CACHE_PATH = Path(
-    os.environ.get("NUCLEONIC_NAMES_CACHE")
-    or Path.home() / ".cache" / "nucleonic" / "session-names.json"
+    os.environ.get("NUCLEON_NAMES_CACHE")
+    or os.environ.get("NUCLEONIC_NAMES_CACHE")
+    or Path.home() / ".cache" / "nucleon" / "session-names.json"
 )
 FOCUS_CACHE_PATH = Path(
-    os.environ.get("NUCLEONIC_FOCUS_CACHE")
-    or Path.home() / ".cache" / "nucleonic" / "session-focus.json"
+    os.environ.get("NUCLEON_FOCUS_CACHE")
+    or os.environ.get("NUCLEONIC_FOCUS_CACHE")
+    or Path.home() / ".cache" / "nucleon" / "session-focus.json"
 )
-LOCK_PATH = Path.home() / ".cache" / "nucleonic" / "titles.lock"
-LOG_PATH = Path.home() / ".cache" / "nucleonic" / "titles.log"
+LOCK_PATH = Path.home() / ".cache" / "nucleon" / "titles.lock"
+LOG_PATH = Path.home() / ".cache" / "nucleon" / "titles.log"
 SERVER_GONE_EXIT_S = 120.0
-SOURCE_ID = "nucleonic-titles"
+SOURCE_ID = "nucleon-titles"
 TTL_MS = 30_000
 REFRESH_S = 10.0
 TAIL_BYTES = 256 * 1024
@@ -71,7 +73,7 @@ INTEL_SYSTEM_PROMPT = (
     "  * Only include a client/customer name when the work is actually FOR that client — NEVER grab a client name merely because a release was spot-checked in their account.\n"
     "  * Contrast:\n"
     "    BAD: 'Production data load' (who for?) / 'Acme & Beta audit' (audit of what?) -> GOOD: 'Acme/Beta prod data loads'\n"
-    "    BAD: 'Sidebar accuracy' (accuracy of what?) -> GOOD: 'Nucleonic sidebar UX'\n"
+    "    BAD: 'Sidebar accuracy' (accuracy of what?) -> GOOD: 'Nucleon sidebar UX'\n"
     "    BAD: 'Workspace tabs' (what about them?) -> GOOD: 'Workspace tab layout & S3'\n"
     "- Use ALL dossier evidence (full prompts, agent plan checklist, assistant narrative, git branch, recent commits, touched files).\n"
     "- Stay current: ignore a single quick side detour ('restart app', 'copy to clipboard'), "
@@ -86,7 +88,7 @@ INTEL_SYSTEM_PROMPT = (
     "  * Header 'Acme/Beta prod data loads' -> Focus 'Both live orgs verified clean' (idle/done)\n"
     "  * Header 'Prod release & Chrome QA' -> Focus 'Live in prod, all pages checked' (idle/done)\n"
     "  * Header 'Workspace tab layout & S3' -> Focus 'Layout fix landed, starting S3 fix' (working)\n"
-    "  * Header 'Nucleonic sidebar UX' -> Focus 'Refining headers and click stability' (working)\n"
+    "  * Header 'Nucleon sidebar UX' -> Focus 'Refining headers and click stability' (working)\n"
     "  * Header 'Billing exports' -> Focus 'Needs deploy approval' (blocked)\n"
     "- Zoom WAY OUT from micro-steps, housekeeping, or raw shell commands.\n"
     "- Match State:\n"
@@ -105,9 +107,21 @@ def safe_float(value: Any, default: float) -> float:
         return default
 
 
-POLL_SECONDS = max(2.0, safe_float(os.environ.get("NUCLEONIC_TITLES_POLL", "3.0"), 3.0))
+POLL_SECONDS = max(
+    2.0,
+    safe_float(
+        os.environ.get("NUCLEON_TITLES_POLL") or os.environ.get("NUCLEONIC_TITLES_POLL") or "3.0",
+        3.0,
+    ),
+)
 NAME_REFRESH_SECONDS = max(
-    15.0, safe_float(os.environ.get("NUCLEONIC_NAME_REFRESH", "30.0"), 30.0)
+    15.0,
+    safe_float(
+        os.environ.get("NUCLEON_NAME_REFRESH")
+        or os.environ.get("NUCLEONIC_NAME_REFRESH")
+        or "30.0",
+        30.0,
+    ),
 )
 
 UNICODE_GLYPHS = {
@@ -117,6 +131,15 @@ UNICODE_GLYPHS = {
     "agy": "✦",
     "antigravity-cli": "✦",
     "gemini": "✦",
+    "deepseek": "◉",
+    "dsh": "◉",
+    "deepseek-cli": "◉",
+    "deepseek-tui": "◉",
+    "deepcode": "◉",
+    "near": "◈",
+    "near-vm": "◈",
+    "near-mac": "◈",
+    "near-lab": "◈",
     "opencode": "◈",
     "cursor": "▸",
 }
@@ -129,6 +152,15 @@ CUSTOM_PUA_GLYPHS = {
     "agy": "\U000f5005",
     "antigravity-cli": "\U000f5005",
     "gemini": "\U000f5005",
+    "deepseek": "◉",
+    "dsh": "◉",
+    "deepseek-cli": "◉",
+    "deepseek-tui": "◉",
+    "deepcode": "◉",
+    "near": "◈",
+    "near-vm": "◈",
+    "near-mac": "◈",
+    "near-lab": "◈",
     "opencode": "\U000f5004",
     "cursor": "▸",
 }
@@ -194,7 +226,8 @@ _focus_disk_loaded = False
 
 def use_custom_icons() -> bool:
     return (
-        os.environ.get("NUCLEONIC_CUSTOM_ICONS") == "1"
+        os.environ.get("NUCLEON_CUSTOM_ICONS") == "1"
+        or os.environ.get("NUCLEONIC_CUSTOM_ICONS") == "1"
         or os.environ.get("HERDR_CUSTOM_ICONS") == "1"
     )
 
@@ -227,11 +260,14 @@ def short_model_label(raw: str) -> str:
     return lower[:12]
 
 
-def nucleonic_bin() -> str:
-    """Resolve the installed Nucleonic binary before falling back to PATH `herdr`."""
+def nucleon_bin() -> str:
+    """Resolve the installed Nucleon binary before falling back to PATH `herdr`."""
     candidates = [
+        os.environ.get("NUCLEON_BIN") or "",
         os.environ.get("NUCLEONIC_BIN") or "",
+        str(Path.home() / ".local" / "lib" / "nucleon" / "herdr"),
         str(Path.home() / ".local" / "lib" / "nucleonic" / "herdr"),
+        shutil.which("nucleon") or "",
         shutil.which("nucleonic") or "",
         shutil.which("herdr") or "",
         str(Path.home() / ".local" / "bin" / "herdr"),
@@ -243,10 +279,14 @@ def nucleonic_bin() -> str:
 
 
 def name_bin() -> str | None:
-    local = Path.home() / ".local" / "bin" / "nucleonic-name"
-    if local.is_file() and os.access(local, os.X_OK):
-        return str(local)
-    return shutil.which("nucleonic-name")
+    for name in ("nucleon-name", "nucleonic-name"):
+        local = Path.home() / ".local" / "bin" / name
+        if local.is_file() and os.access(local, os.X_OK):
+            return str(local)
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
 
 
 def _load_focus_store() -> None:
@@ -800,7 +840,7 @@ def _blocked_screen_snippet(pane_id: str) -> str:
         return ""
     try:
         res = subprocess.run(
-            [nucleonic_bin(), "agent", "read", pane_id, "--source", "detection", "--lines", "14", "--format", "text"],
+            [nucleon_bin(), "agent", "read", pane_id, "--source", "detection", "--lines", "14", "--format", "text"],
             capture_output=True,
             text=True,
             timeout=3,
@@ -841,7 +881,7 @@ def _parse_intel_json(raw: str) -> tuple[str, str | None] | None:
 
 def _run_intel_llm(dossier_text: str) -> tuple[str, str | None] | None:
     """Opt-in joint Header+Focus synthesis with automatic Sonnet -> Haiku -> Codex ephemeral fallback."""
-    if os.environ.get("NUCLEONIC_NAME_LLM", "0") != "1":
+    if (os.environ.get("NUCLEON_NAME_LLM") or os.environ.get("NUCLEONIC_NAME_LLM") or "0") != "1":
         return None
     env = {
         k: v
@@ -856,7 +896,7 @@ def _run_intel_llm(dossier_text: str) -> tuple[str, str | None] | None:
     codex_bin = shutil.which("codex")
     attempts: list[tuple[list[str], str, int]] = []
     if claude_bin:
-        primary = os.environ.get("NUCLEONIC_INTEL_MODEL", "sonnet")
+        primary = os.environ.get("NUCLEON_INTEL_MODEL") or os.environ.get("NUCLEONIC_INTEL_MODEL") or "sonnet"
         for model_name in (primary, "haiku"):
             if model_name == "haiku" and primary == "haiku" and attempts:
                 continue
@@ -965,7 +1005,7 @@ def resolve_session_intel(
     entry = _focus_store.get(session_id) or {}
     prev_focus = str(entry.get("focus") or "")
 
-    if os.environ.get("NUCLEONIC_NAME_LLM", "0") == "1" and (recent or exec_info["replies"] or exec_info["plan"]):
+    if (os.environ.get("NUCLEON_NAME_LLM") or os.environ.get("NUCLEONIC_NAME_LLM") or "0") == "1" and (recent or exec_info["replies"] or exec_info["plan"]):
         now_w = time.time()
         now_m = time.monotonic()
         elapsed = now_w - float(entry.get("synth_wall") or 0.0)
@@ -1094,7 +1134,7 @@ def resolve_session_intel(
 def fetch_snapshot() -> dict[str, Any] | None:
     try:
         res = subprocess.run(
-            [nucleonic_bin(), "api", "snapshot"],
+            [nucleon_bin(), "api", "snapshot"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -1111,7 +1151,7 @@ def report_pane_metadata(pane_id: str, tokens: dict[str, str], source: str = SOU
     if not tokens:
         return
     cmd = [
-        nucleonic_bin(),
+        nucleon_bin(),
         "pane",
         "report-metadata",
         pane_id,
@@ -1254,8 +1294,20 @@ def sync_once(
                         )
                     seen_triage_name[session_id] = t_name
 
-        desired: dict[str, str] = {"agent_icon": provider_glyph(kind)}
+        brand = str(tokens.get("agent_brand") or "").strip().lower()
         model_raw = str(tokens.get("model_raw") or tokens.get("model") or "")
+        model_low = model_raw.lower()
+        if not brand and kind == "opencode":
+            if "near·mac" in model_low or "near-mac" in model_low:
+                brand = "near-mac"
+            elif "near" in model_low or "abliterated" in model_low:
+                brand = "near-vm"
+            elif "deepseek" in model_low or model_low in ("flash", "v4-pro", "r1"):
+                brand = "deepseek"
+        effective_kind = brand or kind
+        desired: dict[str, str] = {"agent_icon": provider_glyph(effective_kind)}
+        if brand:
+            desired["agent_brand"] = brand
         short_model = short_model_label(model_raw)
         if short_model:
             desired["model"] = short_model
@@ -1272,7 +1324,7 @@ def sync_once(
             kind.startswith("claude")
             and session_id
             and not locked_title
-            and os.environ.get("NUCLEONIC_NAME_LLM", "0") != "1"
+            and (os.environ.get("NUCLEON_NAME_LLM") or os.environ.get("NUCLEONIC_NAME_LLM") or "0") != "1"
         ):
             title = claude_own_title(session_id) or title
 
@@ -1377,7 +1429,7 @@ def main(argv: list[str]) -> int:
         # In zero-LLM mode, keep heuristic session titles refreshed via nucleonic-name.
         if (
             namer
-            and os.environ.get("NUCLEONIC_NAME_LLM", "0") != "1"
+            and (os.environ.get("NUCLEON_NAME_LLM") or os.environ.get("NUCLEONIC_NAME_LLM") or "0") != "1"
             and (once or now - last_refresh >= NAME_REFRESH_SECONDS)
         ):
             try:
