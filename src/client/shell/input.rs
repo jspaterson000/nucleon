@@ -415,6 +415,13 @@ impl ClientShellState {
                         || (matches!(key.code, KeyCode::Char('c' | 'C'))
                             && key.modifiers == crossterm::event::KeyModifiers::CONTROL)
                         || is_ctrl_bracket_key(&key);
+                    if is_user_stop_key {
+                        // Refresh ledger stamp on Esc/Ctrl+C so a goal opened within the
+                        // last 400ms poll window is still paused immediately.
+                        if let Some(snap) = self.snapshot.as_deref() {
+                            self.boss_ledger.sync_with_snapshot(snap);
+                        }
+                    }
                     if is_user_stop_key && self.boss_ledger.has_open_goal(pane_id) {
                         let pane_owned = pane_id.clone();
                         let reason = if key.code == KeyCode::Esc || is_ctrl_bracket_key(&key) {

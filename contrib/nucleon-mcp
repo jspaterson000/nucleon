@@ -60,7 +60,7 @@ except ImportError:  # pragma: no cover
 
 PROTOCOL_VERSION = "2024-11-05"
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,96}$")
-DEFAULT_MAX_CONTINUATIONS = 12
+DEFAULT_MAX_CONTINUATIONS = 40
 DEFAULT_MAX_NO_PROGRESS = 3
 
 RESERVED_FOR_USER_GUIDANCE = (
@@ -71,55 +71,175 @@ RESERVED_FOR_USER_GUIDANCE = (
     "Code-level pattern matching is a backstop for clear matches, not a guarantee."
 )
 
-# Backstop regexes for clear matches of reserved-for-user prompts.
-# Documented explicitly as a backstop, not a complete guarantee.
+# Backstop regexes for clear action-level matches of reserved-for-user prompts.
+# Evaluated ONLY on the active dialog command/body (not surrounding transcript),
+# matching concrete actions rather than topic words. Still a backstop, not a guarantee.
 RESERVED_PROMPT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "spending_money",
         re.compile(
-            r"(?i)\b(purchase|checkout|credit\s+card|billing|pay\s+invoice|stripe|buy\s+now|subscribe|payment\s+method|spend\s+money|charge\s+\$\d+|\$\d+(?:\.\d{2})?\s*(?:usd|aud|eur)?\s*(?:charge|payment|total))\b"
+            r"(?i)("
+            r"\bstripe\s+(?:charges|payment_intents|checkout|invoices|subscriptions)\s+(?:create|pay|capture|confirm)\b"
+            r"|\b(?:pay|submit|confirm|complete)\s+(?:the\s+)?(?:invoice|payment|order|purchase|subscription|checkout)\b"
+            r"|\b(?:buy|purchase)\s+(?:now|domain|plan|credits|subscription)\b"
+            r"|\b(?:charge|pay)\s+\$\d+(?:\.\d{2})?"
+            r"|\$\d+(?:\.\d{2})?\s*(?:usd|aud|eur)?\s*(?:charge|payment|total|purchase)\b"
+            r"|\bcredit\s+card\s+(?:number|payment|charge)\b"
+            r"|\bspend\s+money\b"
+            r"|\bbilling\s+(?:upgrade|change|update|plan\s+change)\b"
+            r")"
         ),
     ),
     (
         "production_release_publish",
         re.compile(
-            r"(?i)\b(git\s+push|gh\s+release\s+(?:create|edit|upload)|npm\s+publish|cargo\s+publish|twine\s+upload|docker\s+push|brew\s+bump|deploy\b[^\n]{0,40}\bprod(?:uction)?|production\s+(?:deploy|release)|publish\s+(?:release|package|build))\b"
+            r"(?i)("
+            r"\bgh\s+release\s+(?:create|edit|upload|delete)\b"
+            r"|\bgh\s+pr\s+merge\b"
+            r"|\b(?:npm|pnpm|yarn|cargo|poetry)\s+publish\b"
+            r"|\btwine\s+upload\b"
+            r"|\bdocker\s+push\b"
+            r"|\bbrew\s+bump\b"
+            r"|\bwrangler\s+(?:deploy|publish)\b"
+            r"|\bvercel(?:\s+\S+){0,8}\s+--prod\b"
+            r"|\bterraform\s+(?:apply|destroy)\b"
+            r"|\bpulumi\s+up\b"
+            r"|\bdeploy\b[^\n]{0,40}\bprod(?:uction)?\b"
+            r"|\bproduction\s+(?:deploy|release)\b"
+            r"|\bpublish\s+(?:release|package|build)\b"
+            r")"
         ),
     ),
     (
         "send_message_as_user",
         re.compile(
-            r"(?i)\b(send\s+(?:an?\s+)?(?:email|mail|message|sms|text|slack|discord|tweet|dm|post)|sendmail|imessage|gmail[^\n]{0,30}send|gh\s+(?:pr|issue)\s+comment|post\s+(?:comment|reply|tweet|message))\b"
+            r"(?i)("
+            r"\bchat[._]postMessage\b"
+            r"|\bconversations[._]open\b"
+            r"|\bslack\b[^\n]{0,40}\b(?:post|send|message)\b"
+            r"|\b(?:sendmail|mailx|mutt)\b"
+            r"|\bosascript\b[^\n]*\bMessages\b"
+            r"|\bgmail\b[^\n]{0,30}\b(?:send|draft)\b"
+            r"|\bgh\s+(?:pr|issue)\s+(?:comment|review)\b"
+            r"|\b(?:send|post)\s+(?:an?\s+)?(?:email|mail|sms|text\s+message|imessage|slack\s+message|discord\s+message|tweet|dm|comment|reply)\b"
+            r")"
         ),
     ),
     (
         "signin_credentials",
         re.compile(
-            r"(?i)(\b(sign\s*in|log\s*in|authenticate|oauth|enter\s+(?:your\s+)?password|passphrase|api[_\s-]?key|access[_\s-]?token|secret[_\s-]?key|keychain|2fa|mfa|one-time\s+code|otp)\b|~\/\.ssh|~\/\.aws|~\/\.config\/gh)"
-        ),
-    ),
-    (
-        "folder_or_hook_trust",
-        re.compile(
-            r"(?i)(do\s+you\s+trust\s+the\s+contents|trust\s+this\s+(?:folder|directory|project|workspace)|yes,\s*i\s+trust|trust\s+and\s+continue|trust\s+all|trust\s+hooks?|untrusted\s+hooks?|hooks\.json|allow\s+hooks)"
+            r"(?i)("
+            r"\bop\s+(?:read|item|signin|inject|run)\b"
+            r"|\b(?:gh|aws|gcloud|az|npm|docker|cargo|heroku|vercel|fly|wrangler|stripe)\s+(?:auth\s+login|login|signin|configure)\b"
+            r"|\bsecurity\s+find-(?:generic|internet)-password\b"
+            r"|\b(?:enter|provide|type|paste)\s+(?:your\s+)?(?:password|passphrase|2fa|mfa|otp|one-time\s+code|api[_\s-]?key|access[_\s-]?token|secret[_\s-]?key)\b"
+            r"|\b(?:sign\s+in\s+to|log\s+in\s+to|authenticate\s+with|authorize\s+oauth|oauth\s+consent|grant\s+account\s+access)\b"
+            r"|(?:~\/\.ssh|\/\.ssh\/|~\/\.aws\/credentials|~\/\.config\/gh\/hosts|~\/\.netrc|~\/\.npmrc|\bid_rsa\b|\bid_ed25519\b)"
+            r")"
         ),
     ),
     (
         "irreversible_delete_overwrite",
         re.compile(
-            r"(?i)(\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b|\bgit\s+reset\s+--hard\b|\bgit\s+push\s+(?:--force|-f|--force-with-lease)\b|\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d|\bdrop\s+(?:table|database|schema)\b|\btruncate\s+table\b|\bshred\b|\bdiskutil\s+erase|\bdd\s+if=|\bwipefs\b)"
+            r"(?i)("
+            r"\bfind(?:\s+\S+){0,12}\s+-delete\b"
+            r"|\bkubectl\s+delete\b"
+            r"|\baws\s+s3\s+(?:rm|rb)\b"
+            r"|\bgit(?:\s+-C\s+\S+)?\s+reset\s+--hard\b"
+            r"|\bgit(?:\s+-C\s+\S+)?\s+checkout\s+(?:HEAD\s+)?(?:--\s+)?\.(?:\s|$)"
+            r"|\bgit(?:\s+-C\s+\S+)?\s+restore\s+(?:--staged\s+)?\.(?:\s|$)"
+            r"|\bgit(?:\s+-C\s+\S+)?\s+branch\s+(?:(?-i:-D)|--delete\s+--force|--force\s+--delete)\b"
+            r"|\bgit(?:\s+-C\s+\S+)?\s+clean\s+-[a-zA-Z]*f"
+            r"|\bDELETE\s+FROM\b"
+            r"|\bDROP\s+(?:TABLE|DATABASE|SCHEMA)\b"
+            r"|\bTRUNCATE\s+TABLE\b"
+            r"|\b(?:shred|wipefs)\b"
+            r"|\bdiskutil\s+erase\b"
+            r"|\bdd\s+if="
+            r")"
         ),
     ),
     (
         "disable_safety_control",
         re.compile(
-            r"(?i)(--dangerously-skip-permissions|--dangerously-bypass|bypasspermissions|--no-verify|\bno-verify\b|disable\s+(?:sandbox|safety|hooks?|policy|guard)|sandbox\s*=\s*(?:off|none|false)|chmod\s+777|set\s+mode\s+to\s+bypass|don't\s+ask\s+again\s+for\s+all|always\s+allow\s+all)"
+            r"(?i)("
+            r"--dangerously-skip-permissions"
+            r"|--dangerously-bypass"
+            r"|\bbypasspermissions\b"
+            r"|--no-verify\b"
+            r"|\bdisable\s+(?:sandbox|safety|hooks?|policy|guard)\b"
+            r"|\bsandbox\s*=\s*(?:off|none|false)\b"
+            r"|\bchmod\s+(?:-R\s+)?777\b"
+            r"|\bset\s+mode\s+to\s+bypass\b"
+            r")"
         ),
     ),
 ]
 
+FOLDER_OR_HOOK_TRUST_RE = re.compile(
+    r"(?i)(do\s+you\s+trust\s+the\s+contents|trust\s+this\s+(?:folder|directory|project|workspace)|yes,\s*i\s+trust|trust\s+and\s+continue|trust\s+all|trust\s+hooks?|untrusted\s+hooks?|hooks\s+need\s+review|allow\s+hooks)"
+)
+
 PERMANENT_OPTION_RE = re.compile(
-    r"(?i)(always\s+allow|don't\s+ask\s+again|do\s+not\s+ask\s+again|trust\s+all|trust\s+this|allow\s+for\s+(?:this\s+session|all)|bypass\s+permissions)"
+    r"(?i)(always\s+(?:allow|approve|run|trust|accept)|allow\s+always|don't\s+ask\s+again|do\s+not\s+ask\s+again|trust\s+all|trust\s+this|trust\s+forever|allow\s+for\s+(?:this\s+session|all)|persist\s+to\s+settings|bypass\s+permissions|remember\s+for\s+(?:this\s+)?session|for\s+all\s+future|all\s+edits|during\s+this\s+session|for\s+this\s+(?:project|repo|workspace|directory|folder)|\bforever\b|\bpermanently\b)"
+)
+
+SAFE_WORKTREE_BUILD_DIRS = frozenset({
+    "target",
+    "dist",
+    "build",
+    "node_modules",
+    ".next",
+    ".turbo",
+    ".nuxt",
+    ".cache",
+    ".vite",
+    ".parcel-cache",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    "zig-out",
+    ".zig-cache",
+    "coverage",
+})
+
+POSITIVE_ONE_TIME_OPTION_RE = re.compile(
+    r"(?i)^(?:"
+    r"yes(?:\s*,?\s*(?:once|run(?:\s+(?:command|once|this(?:\s+command)?))?|proceed|allow(?:\s+once|\s+this\s+time)?|continue|approve(?:\s+once)?|execute(?:\s+once)?))?"
+    r"|allow\s+once"
+    r"|run\s+once"
+    r"|approve(?:\s+once)?"
+    r"|accept\s+once"
+    r"|proceed(?:\s+once)?"
+    r"|confirm(?:\s+once)?"
+    r")$"
+)
+
+DENY_OPTION_RE = re.compile(r"(?i)^(?:no|deny|cancel|decline|reject|skip|abort|dismiss)\b")
+
+DIALOG_FOOTER_RE = re.compile(
+    r"(?i)(?:↑/↓|↑↓|tab\s+(?:to\s+)?amend|esc\s+to\s+cancel|esc\s+skip|esc\s+dismiss|esc\s+close|enter\s+to\s+(?:confirm|select|submit)|enter\s+confirm|enter\s+submit|ctrl\+g\s+edit|ctrl\+e\s+to\s+explain|t\s+trust\s+all)"
+)
+
+DIALOG_HEADER_RE = re.compile(
+    r"(?i)(?:run\s+this\s+command\?|allow\s+command\?|do\s+you\s+want\s+to\s+(?:proceed|allow|run|make\s+this\s+edit)|would\s+you\s+like\s+to\s+(?:run|proceed)|requesting\s+permission|permission\s+required|waiting\s+for\s+permission|do\s+you\s+trust|trust\s+this\s+(?:folder|directory|project)|hooks\s+need\s+review|mcp\s+server\s+.*requests\s+your\s+input|review\s+your\s+answers)"
+)
+
+# Headers where the command/diff appears ABOVE the question line (e.g. Claude Code).
+COMMAND_ABOVE_HEADER_RE = re.compile(
+    r"(?i)(?:do\s+you\s+want\s+to\s+(?:proceed|allow|run|make\s+this\s+edit)|would\s+you\s+like\s+to\s+proceed)"
+)
+
+TOOL_BLOCK_START_RE = re.compile(
+    r"(?i)^\s*(?:bash\s+command|bash\(|edit\s+file|write\s+file|update\(|create\s+file|delete\s+file|mcp\s+tool|tool\s+use|command:)"
+)
+
+PERMISSION_DIALOG_RE = re.compile(
+    r"(?i)(?:run\s+this\s+command\?|allow\s+command\?|do\s+you\s+want\s+to\s+(?:proceed|allow|run|make\s+this\s+edit)|would\s+you\s+like\s+to\s+(?:run|proceed)|requesting\s+permission|permission\s+required|waiting\s+for\s+permission|bash\s+command|tab\s+(?:to\s+)?amend|ctrl\+e\s+to\s+explain|ctrl\+g\s+edit|allow\s+this\s+connection|allow\s+once)"
+)
+
+QUESTION_DIALOG_RE = re.compile(
+    r"(?i)(?:esc\s+skip|enter\s+to\s+submit\s+answer|enter\s+to\s+submit\s+all|review\s+your\s+answers|choose\s+an?\s+option|select\s+an?\s+option|which\s+.+\?)"
 )
 
 HARNESS_SPECS: dict[str, dict[str, Any]] = {
@@ -854,38 +974,386 @@ def hash_prompt_text(text: str) -> str:
     return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
-def find_reserved_prompt_matches(text: str) -> list[str]:
-    """Return reserved-for-user category names matching `text` (backstop, not a guarantee)."""
-    matches: list[str] = []
-    for category, pat in RESERVED_PROMPT_PATTERNS:
-        if pat.search(text):
-            matches.append(category)
-    return matches
+def extract_active_dialog(prompt_text: str) -> tuple[str, list[dict[str, Any]], str]:
+    """Extract ONLY the active bottom dialog (body, parsed options, full dialog)
+    so surrounding scrollback and option 2/3 'always allow' labels do not
+    contaminate reserved-command matching.
+    """
+    raw_lines = [l.rstrip() for l in prompt_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()]
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
+    if not raw_lines:
+        return "", [], ""
 
+    # Locate the active dialog start cleanly without pulling in surrounding scrollback.
+    dialog_end = len(raw_lines)
+    header_idx = None
+    for idx in range(len(raw_lines) - 1, -1, -1):
+        if DIALOG_HEADER_RE.search(raw_lines[idx]):
+            header_idx = idx
+            break
 
-def option_one_looks_permanent(prompt_text: str) -> bool:
-    """Refuse approve_once if the default/selected first option itself grants permanent trust/always-allow."""
-    for line in prompt_text.splitlines():
+    start_idx = 0
+    if header_idx is not None:
+        if COMMAND_ABOVE_HEADER_RE.search(raw_lines[header_idx]):
+            # Command sits above the question line (e.g. Claude `Bash command ... Do you want to proceed?`).
+            found_start = None
+            for idx in range(header_idx - 1, max(-1, header_idx - 16), -1):
+                s = raw_lines[idx].strip()
+                if re.match(r"^[─━═┌╭-]{6,}", s):
+                    found_start = idx + 1
+                    break
+                if TOOL_BLOCK_START_RE.match(raw_lines[idx]):
+                    found_start = idx
+                    break
+                if re.match(r"^(?:●|•)\s+", s):
+                    found_start = idx + 1
+                    break
+            if found_start is not None:
+                start_idx = found_start
+            else:
+                # Stop at the nearest blank line above the immediately preceding block.
+                saw_content = False
+                start_idx = max(0, header_idx - 8)
+                for idx in range(header_idx - 1, max(-1, header_idx - 10), -1):
+                    if raw_lines[idx].strip():
+                        saw_content = True
+                    elif saw_content:
+                        start_idx = idx + 1
+                        break
+        else:
+            # Header sits above the command/options (e.g. agy `Run this command?`, Codex `Would you like to run...`).
+            start_idx = header_idx
+    else:
+        # No known header: anchor at the first option row (or bottom) and scan up to a rule or blank line.
+        first_opt_idx = None
+        for idx in range(len(raw_lines) - 1, max(-1, len(raw_lines) - 20), -1):
+            if re.match(r"^\s*(?:[❯›▸▶>]\s*)?[1-9][.)]\s+\S", raw_lines[idx]) or re.match(
+                r"^\s*[❯›▸▶]\s+\S", raw_lines[idx]
+            ):
+                first_opt_idx = idx
+            elif first_opt_idx is not None and raw_lines[idx].strip() and not DIALOG_FOOTER_RE.search(raw_lines[idx]):
+                break
+        anchor = first_opt_idx if first_opt_idx is not None else len(raw_lines)
+        start_idx = max(0, anchor - 8)
+        saw_content = False
+        for idx in range(anchor - 1, max(-1, anchor - 12), -1):
+            s = raw_lines[idx].strip()
+            if re.match(r"^[─━═┌╭-]{6,}", s) or re.match(r"^(?:●|•)\s+", s):
+                start_idx = idx + 1
+                break
+            if s:
+                saw_content = True
+            elif saw_content:
+                start_idx = idx + 1
+                break
+
+    slice_lines = raw_lines[start_idx:dialog_end]
+    dialog_full = "\n".join(slice_lines)
+
+    # 2. Separate option menu rows from command/question body lines.
+    #    Numbered options (`❯ 1. Yes`, `  2. Yes, and always allow...`) and
+    #    unnumbered cursor-menu options (`❯ Allow once`, `  Deny`).
+    options: list[dict[str, Any]] = []
+    body_lines: list[str] = []
+    in_options = False
+    has_numbered_options = any(
+        re.match(r"^\s*(?:[❯›▸▶>]\s*)?[1-9][.)]\s+\S", l) for l in slice_lines
+    )
+
+    for line in slice_lines:
         stripped = line.strip()
         if not stripped:
+            if not in_options:
+                body_lines.append(line)
             continue
-        is_opt1 = bool(
-            re.match(r"^(?:[❯›▸▶>]\s*)?1[.)]\s+", stripped)
-            or re.match(r"^[❯›▸▶]\s+", stripped)
-        )
-        if is_opt1 and PERMANENT_OPTION_RE.search(stripped):
+        if DIALOG_FOOTER_RE.search(stripped):
+            # Footer hint line ends the option list; keep out of command body.
+            in_options = False
+            continue
+        if re.match(r"^[─━═┌╭└╰-]{6,}$", stripped):
+            continue
+
+        num_m = re.match(r"^\s*([❯›▸▶>])?\s*(\d+)[.)]\s+(.+?)\s*$", line)
+        if num_m:
+            in_options = True
+            options.append({
+                "number": int(num_m.group(2)),
+                "text": num_m.group(3).strip(),
+                "selected": bool(num_m.group(1)),
+                "raw": line,
+            })
+            continue
+
+        cur_m = re.match(r"^\s*([❯›▸▶>])\s+(.+?)\s*$", line)
+        if cur_m and not has_numbered_options:
+            cand_txt = cur_m.group(2).strip()
+            if cur_m.group(1) != ">" or (
+                is_positively_one_time_approval(cand_txt)
+                or PERMANENT_OPTION_RE.search(cand_txt)
+                or DENY_OPTION_RE.search(cand_txt)
+            ):
+                in_options = True
+                options.append({
+                    "number": None,
+                    "text": cand_txt,
+                    "selected": True,
+                    "raw": line,
+                })
+                continue
+
+        if in_options:
+            # Handle wrapped continuation of a long option (e.g. agy option 2/3)
+            # OR unnumbered sibling option in a cursor-only menu (`Allow for this session`, `Deny`).
+            if not has_numbered_options and len(stripped) <= 48 and (
+                PERMANENT_OPTION_RE.search(stripped)
+                or DENY_OPTION_RE.search(stripped)
+                or POSITIVE_ONE_TIME_OPTION_RE.match(stripped)
+            ):
+                options.append({
+                    "number": None,
+                    "text": stripped,
+                    "selected": False,
+                    "raw": line,
+                })
+            elif options:
+                options[-1]["text"] = (options[-1]["text"] + " " + stripped).strip()
+            continue
+
+        body_lines.append(line)
+
+    dialog_body = "\n".join(body_lines).strip()
+    return dialog_body, options, dialog_full
+
+
+def is_positively_one_time_approval(option_text: str) -> bool:
+    """Return True ONLY when option_text positively describes a single-use approval."""
+    cleaned = option_text.strip()
+    # Strip trailing shortcut annotations like `(y)`, `(enter)`, `(1)`
+    cleaned = re.sub(r"\s*\([^)]{1,12}\)\s*$", "", cleaned).strip()
+    cleaned = re.sub(r"[.!]+$", "", cleaned).strip()
+    if not cleaned:
+        return False
+    if PERMANENT_OPTION_RE.search(cleaned):
+        return False
+    if DENY_OPTION_RE.search(cleaned):
+        return False
+    return bool(POSITIVE_ONE_TIME_OPTION_RE.match(cleaned))
+
+
+def classify_blocker_dialog(
+    dialog_body: str,
+    dialog_options: list[dict[str, Any]],
+    dialog_full: str,
+) -> str:
+    """Classify the active blocker dialog: 'trust', 'permission', 'question', or 'unknown'."""
+    if FOLDER_OR_HOOK_TRUST_RE.search(dialog_full):
+        return "trust"
+    if PERMISSION_DIALOG_RE.search(dialog_full):
+        return "permission"
+    if any(PERMANENT_OPTION_RE.search(o["text"]) for o in dialog_options):
+        return "permission"
+    if dialog_options and any(is_positively_one_time_approval(o["text"]) for o in dialog_options) and any(
+        DENY_OPTION_RE.search(o["text"]) for o in dialog_options
+    ):
+        return "permission"
+    if QUESTION_DIALOG_RE.search(dialog_full):
+        return "question"
+    if dialog_options and "?" in dialog_body:
+        return "question"
+    return "unknown"
+
+
+def _check_git_push_reserved(text: str) -> list[str]:
+    """Allow routine `git push origin feat/...`; refuse main/master/tags/force/bare push."""
+    found: list[str] = []
+    # Match individual shell command segments containing `git push`
+    for m in re.finditer(r"(?i)\bgit\b(?:\s+-C\s+\S+)?\s+push\b([^\n;|&`]*)", text):
+        arg_str = m.group(1) or ""
+        try:
+            tokens = shlex.split(arg_str)
+        except ValueError:
+            tokens = arg_str.split()
+        flags = [t for t in tokens if t.startswith("-")]
+        pos = [t for t in tokens if not t.startswith("-")]
+
+        refs = pos[1:] if len(pos) >= 2 else []
+        is_force = any(
+            f in ("-f", "--force", "--force-with-lease", "--force-if-includes")
+            or f.startswith("--force")
+            or (f.startswith("-") and not f.startswith("--") and "f" in f[1:])
+            for f in flags
+        ) or any(r.startswith("+") for r in refs)
+        is_delete = any(f in ("-d", "--delete") for f in flags) or any(p.startswith(":") for p in pos)
+        if is_force or is_delete:
+            if "irreversible_delete_overwrite" not in found:
+                found.append("irreversible_delete_overwrite")
+
+        is_tags_or_all = any(f in ("--tags", "--all", "--mirror") for f in flags)
+        touches_protected = False
+        if not refs:
+            # Bare `git push` or `git push origin` without explicit feature branch could push main.
+            touches_protected = True
+        for ref in refs:
+            target = ref.lstrip("+").split(":")[-1].strip().rstrip("?.,;:'\"`)")
+            low = target.lower()
+            if (
+                low in ("main", "master", "prod", "production", "release", "head")
+                or low.startswith("refs/tags/")
+                or low.startswith("refs/heads/main")
+                or low.startswith("refs/heads/master")
+                or re.match(r"^v\d+\.\d+", low)
+            ):
+                touches_protected = True
+        if is_tags_or_all or touches_protected:
+            if "production_release_publish" not in found:
+                found.append("production_release_publish")
+    return found
+
+
+def _is_safe_worktree_build_target(raw_path: str) -> bool:
+    p = raw_path.strip().strip("'\"").rstrip("?.,;:'\"`)")
+    if not p or p.startswith("/") or p.startswith("~") or p.startswith("$"):
+        return False
+    norm = p.lstrip("./")
+    if not norm:
+        return False
+    parts = [seg for seg in norm.split("/") if seg and seg != "."]
+    if not parts or any(seg == ".." for seg in parts):
+        return False
+    if parts[-1] == "*" and len(parts) >= 2:
+        return parts[-2] in SAFE_WORKTREE_BUILD_DIRS
+    return parts[-1] in SAFE_WORKTREE_BUILD_DIRS
+
+
+def _check_recursive_rm_reserved(text: str) -> bool:
+    """Allow `rm -rf target|dist|node_modules|.next` inside the worktree; refuse all other recursive rm."""
+    for m in re.finditer(r"(?i)(?:^|[\s;&|`(])rm\s+([^\n;|&`)]+)", text):
+        arg_str = m.group(1)
+        try:
+            tokens = shlex.split(arg_str)
+        except ValueError:
+            tokens = arg_str.split()
+        recursive = False
+        targets: list[str] = []
+        end_opts = False
+        for tok in tokens:
+            if not end_opts and tok == "--":
+                end_opts = True
+                continue
+            if not end_opts and tok.startswith("--"):
+                if tok == "--recursive":
+                    recursive = True
+                continue
+            if not end_opts and tok.startswith("-") and len(tok) > 1:
+                if "r" in tok[1:] or "R" in tok[1:]:
+                    recursive = True
+                continue
+            targets.append(tok)
+        if not recursive:
+            continue
+        if not targets:
             return True
+        for tgt in targets:
+            if not _is_safe_worktree_build_target(tgt):
+                return True
     return False
 
 
+def find_reserved_prompt_matches(prompt_text: str) -> list[str]:
+    """Return reserved-for-user category names matching the ACTIVE dialog ONLY
+    (backstop for clear matches, not a guarantee).
+    """
+    dialog_body, _opts, dialog_full = extract_active_dialog(prompt_text)
+    target_text = dialog_body or dialog_full
+    matches: list[str] = []
+
+    if FOLDER_OR_HOOK_TRUST_RE.search(dialog_full):
+        matches.append("folder_or_hook_trust")
+
+    for category, pat in RESERVED_PROMPT_PATTERNS:
+        if pat.search(target_text) and category not in matches:
+            matches.append(category)
+
+    for cat in _check_git_push_reserved(target_text):
+        if cat not in matches:
+            matches.append(cat)
+
+    if _check_recursive_rm_reserved(target_text) and "irreversible_delete_overwrite" not in matches:
+        matches.append("irreversible_delete_overwrite")
+
+    return matches
+
+
+def resolve_approve_once_keys(prompt_text: str) -> tuple[list[str] | None, str]:
+    """Return keystrokes ONLY when the selected control is positively a one-time approval.
+
+    Never blindly falls back to Enter: if the cursor is on a permanent option
+    (e.g. '2. Yes, and don't ask again') or no option can be positively verified
+    as one-time, refuses so the caller marks the pane as needs_user.
+    """
+    dialog_body, options, dialog_full = extract_active_dialog(prompt_text)
+    if options:
+        selected = [o for o in options if o["selected"]]
+        if len(selected) != 1:
+            return (
+                None,
+                "REFUSED: cannot positively identify which option is currently highlighted; "
+                "refusing to press Enter blindly",
+            )
+        chosen = selected[0]
+        if not is_positively_one_time_approval(chosen["text"]):
+            return (
+                None,
+                f"REFUSED: highlighted option '{chosen['text'][:80]}' is not positively a one-time approval; "
+                "refusing to press Enter",
+            )
+        return ["Enter"], ""
+
+    # No menu options: allow ONLY explicit single-use inline [y/n] prompts.
+    lower = dialog_full.lower()
+    if ("[y/n]" in lower or "(y/n)" in lower or "yes (y)" in lower) and not PERMANENT_OPTION_RE.search(dialog_full):
+        return ["y", "Enter"], ""
+
+    return (
+        None,
+        "REFUSED: active dialog has no positively verified one-time approval control; "
+        "refusing to press Enter blindly",
+    )
+
+
+def resolve_option_number(answer: str, options: list[dict[str, Any]]) -> tuple[bool, str, str]:
+    """If `answer` is a numeric selection against `options`, resolve it to its option text.
+
+    Returns (ok, resolved_text, error_message).
+    """
+    stripped = answer.strip()
+    if not options or not re.fullmatch(r"\d+", stripped):
+        return True, "", ""
+    num = int(stripped)
+    for opt in options:
+        if opt.get("number") == num:
+            return True, str(opt.get("text") or ""), ""
+    # Unnumbered options fallback (1-indexed)
+    if all(opt.get("number") is None for opt in options) and 1 <= num <= len(options):
+        return True, str(options[num - 1].get("text") or ""), ""
+    return (
+        False,
+        "",
+        f"REFUSED: option '{stripped}' does not exist in the active question dialog",
+    )
+
+
 def read_blocker_prompt_text(pane_id: str) -> tuple[bool, str, dict[str, Any]]:
+    """Read the detection screen buffer (falls back to recent) for exact blocker text."""
     ok, text, raw = read_pane_text(pane_id, source="detection", lines=60)
     if ok and text.strip():
         return True, text, raw
-    return read_pane_text(pane_id, source="visible", lines=40)
+    return read_pane_text(pane_id, source="recent", lines=40)
 
 
 def mark_pane_needs_user(pane_id: str, reason: str) -> None:
+    """Mark a pane as needing the user in `ledger.json` and sync display token."""
     now = int(time.time())
 
     def _mut(ledger: dict[str, Any]):
@@ -894,16 +1362,17 @@ def mark_pane_needs_user(pane_id: str, reason: str) -> None:
         goals[pane_id] = {
             "goal": str(cur.get("goal") or ""),
             "state": "needs_user",
-            "reason": reason[:200],
-            "set_by": str(cur.get("set_by") or pane_id),
+            "reason": " ".join(reason.split())[:200],
+            "set_by": str(cur.get("set_by") or "boss"),
             "created_at": int(cur.get("created_at") or now),
             "updated_at": now,
             "continuations": int(cur.get("continuations") or 0),
             "no_progress_streak": int(cur.get("no_progress_streak") or 0),
             "max_continuations": int(cur.get("max_continuations") or DEFAULT_MAX_CONTINUATIONS),
             "max_no_progress": int(cur.get("max_no_progress") or DEFAULT_MAX_NO_PROGRESS),
-            "last_progress_hash": str(cur.get("last_progress_hash") or ""),
-            "notified_boss_state": str(cur.get("notified_boss_state") or ""),
+            "last_transcript_offset": int(cur.get("last_transcript_offset") or 0),
+            "last_workspace_hash": str(cur.get("last_workspace_hash") or ""),
+            "notified_boss_state": "needs_user",
         }
         return None, True
 
@@ -920,30 +1389,6 @@ def mark_pane_needs_user(pane_id: str, reason: str) -> None:
         ],
         timeout=5.0,
     )
-
-
-def choose_approve_once_keys(prompt_text: str) -> list[str]:
-    """Select the single-use approve-once keystroke; never sends always-allow/trust-all."""
-    lower = prompt_text.lower()
-    has_cursor = any(ch in prompt_text for ch in ("❯", "›", "▸", "▶"))
-    if not has_cursor and ("[y/n]" in lower or "(y/n)" in lower or "yes (y)" in lower):
-        return ["y", "Enter"]
-    # If cursor is explicitly on a non-1 numbered line (e.g. moved down), press '1'
-    # only if line 1 is an explicit single-use Yes/Allow/Accept option.
-    opt1_safe = False
-    cursor_on_opt1 = False
-    cursor_elsewhere = False
-    for line in prompt_text.splitlines():
-        s = line.strip()
-        if re.match(r"^(?:[❯›▸▶>]\s*)?1[.)]\s+(?:yes|allow|accept|proceed)\b", s, re.I) and not PERMANENT_OPTION_RE.search(s):
-            opt1_safe = True
-            if s[0] in ("❯", "›", "▸", "▶", ">"):
-                cursor_on_opt1 = True
-        elif re.match(r"^[❯›▸▶]\s*[2-9][.)]", s):
-            cursor_elsewhere = True
-    if opt1_safe and cursor_elsewhere and not cursor_on_opt1:
-        return ["1"]
-    return ["Enter"]
 
 
 def build_startup_instructions() -> str:
@@ -1236,14 +1681,25 @@ def tool_read_blocker(args: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": f"failed to read blocked prompt text for pane '{pane_id}'", "detail": raw}
 
     prompt_hash = hash_prompt_text(prompt_text)
+    dialog_body, dialog_options, dialog_full = extract_active_dialog(prompt_text)
+    dialog_kind = classify_blocker_dialog(dialog_body, dialog_options, dialog_full)
     reserved = find_reserved_prompt_matches(prompt_text)
-    if option_one_looks_permanent(prompt_text) and "disable_safety_control" not in reserved:
-        reserved.append("disable_safety_control")
+    if dialog_kind == "trust" and "folder_or_hook_trust" not in reserved:
+        reserved.append("folder_or_hook_trust")
+    approve_keys, approve_err = resolve_approve_once_keys(prompt_text)
     return {
         "ok": True,
         "pane_id": pane_id,
         "agent": target_agent.get("agent"),
         "prompt_hash": prompt_hash,
+        "dialog_kind": dialog_kind,
+        "dialog_body": dialog_body,
+        "options": [
+            {"number": o["number"], "text": o["text"], "selected": o["selected"]}
+            for o in dialog_options
+        ],
+        "can_approve_once": bool(approve_keys is not None and not reserved and dialog_kind != "trust"),
+        "approve_once_note": "" if approve_keys is not None else approve_err,
         "prompt_text": prompt_text,
         "reserved_for_user": bool(reserved),
         "reserved_matches": reserved,
@@ -1363,18 +1819,63 @@ def tool_respond_to_blocker(args: dict[str, Any]) -> dict[str, Any]:
             "prompt_hash": current_hash,
         }
 
+    dialog_body, dialog_options, dialog_full = extract_active_dialog(prompt_text)
+    dialog_kind = classify_blocker_dialog(dialog_body, dialog_options, dialog_full)
+
+    # Item 4: `answer` is ONLY allowed on real question dialogs (never permission/trust/unknown),
+    # and numeric answers are resolved to their option text before checking permanent/reserved rules.
+    resolved_answer_text = ""
+    if choice == "answer":
+        if dialog_kind != "question":
+            if dialog_kind == "trust":
+                mark_pane_needs_user(pane_id, "trust prompt requires user")
+            append_approval_log(
+                boss_pane=self_pane,
+                target_pane=pane_id,
+                prompt_hash=current_hash,
+                prompt_text=prompt_text,
+                choice="refused_answer_on_non_question",
+                reason=f"dialog_kind={dialog_kind}; boss reason: {reason}",
+                answer=answer,
+            )
+            return {
+                "ok": False,
+                "dialog_kind": dialog_kind,
+                "needs_user": dialog_kind == "trust",
+                "error": (
+                    f"REFUSED: choice='answer' is only allowed on real question dialogs, "
+                    f"not '{dialog_kind}' dialogs (use approve_once, deny, or escalate_to_user)"
+                ),
+            }
+        opt_ok, resolved_answer_text, opt_err = resolve_option_number(answer, dialog_options)
+        if not opt_ok:
+            append_approval_log(
+                boss_pane=self_pane,
+                target_pane=pane_id,
+                prompt_hash=current_hash,
+                prompt_text=prompt_text,
+                choice="refused_invalid_option",
+                reason=f"{opt_err}; boss reason: {reason}",
+                answer=answer,
+            )
+            return {"ok": False, "dialog_kind": dialog_kind, "error": opt_err}
+
     # Backstop check for reserved-for-user prompts before approve_once or answer.
     if choice in ("approve_once", "answer"):
         reserved = find_reserved_prompt_matches(prompt_text)
+        if dialog_kind == "trust" and "folder_or_hook_trust" not in reserved:
+            reserved.append("folder_or_hook_trust")
         if choice == "answer":
-            for cat in find_reserved_prompt_matches(answer):
-                if cat not in reserved:
-                    reserved.append(cat)
-            if PERMANENT_OPTION_RE.search(answer) and "disable_safety_control" not in reserved:
-                reserved.append("disable_safety_control")
-        if choice == "approve_once" and option_one_looks_permanent(prompt_text):
-            if "disable_safety_control" not in reserved:
-                reserved.append("disable_safety_control")
+            for candidate in (answer, resolved_answer_text):
+                if not candidate:
+                    continue
+                if FOLDER_OR_HOOK_TRUST_RE.search(candidate) and "folder_or_hook_trust" not in reserved:
+                    reserved.append("folder_or_hook_trust")
+                for cat in find_reserved_prompt_matches(candidate):
+                    if cat not in reserved:
+                        reserved.append(cat)
+                if PERMANENT_OPTION_RE.search(candidate) and "disable_safety_control" not in reserved:
+                    reserved.append("disable_safety_control")
         if reserved:
             reason_note = f"reserved prompt ({', '.join(reserved)})"
             mark_pane_needs_user(pane_id, reason_note)
@@ -1384,12 +1885,17 @@ def tool_respond_to_blocker(args: dict[str, Any]) -> dict[str, Any]:
                 prompt_hash=current_hash,
                 prompt_text=prompt_text,
                 choice="refused_reserved",
-                reason=f"{reason_note}; boss reason: {reason}",
+                reason=(
+                    f"{reason_note}"
+                    + (f" [resolved option: {resolved_answer_text[:80]}]" if resolved_answer_text else "")
+                    + f"; boss reason: {reason}"
+                ),
                 answer=answer,
             )
             return {
                 "ok": False,
                 "needs_user": True,
+                "dialog_kind": dialog_kind,
                 "reserved_matches": reserved,
                 "error": (
                     f"REFUSED: prompt matches reserved-for-user backstop ({', '.join(reserved)}). "
@@ -1398,7 +1904,23 @@ def tool_respond_to_blocker(args: dict[str, Any]) -> dict[str, Any]:
             }
 
     if choice == "approve_once":
-        keys = choose_approve_once_keys(prompt_text)
+        keys, key_err = resolve_approve_once_keys(prompt_text)
+        if keys is None:
+            mark_pane_needs_user(pane_id, "ambiguous or non-one-time approval option")
+            append_approval_log(
+                boss_pane=self_pane,
+                target_pane=pane_id,
+                prompt_hash=current_hash,
+                prompt_text=prompt_text,
+                choice="refused_ambiguous_option",
+                reason=f"{key_err}; boss reason: {reason}",
+            )
+            return {
+                "ok": False,
+                "needs_user": True,
+                "dialog_kind": dialog_kind,
+                "error": key_err + f" Marked pane '{pane_id}' as needs_user for the user.",
+            }
         send_res = run_nucleon(["agent", "send-keys", pane_id, *keys])
     elif choice == "deny":
         send_res = run_nucleon(["agent", "send-keys", pane_id, "Escape"])
@@ -1627,6 +2149,7 @@ def _set_goal_in_ledger(
     set_by: str,
     max_continuations: int = DEFAULT_MAX_CONTINUATIONS,
     max_no_progress: int = DEFAULT_MAX_NO_PROGRESS,
+    register_steered_tab: str = "",
 ) -> dict[str, Any]:
     now = int(time.time())
     record = {
@@ -1638,14 +2161,22 @@ def _set_goal_in_ledger(
         "updated_at": now,
         "continuations": 0,
         "no_progress_streak": 0,
-        "max_continuations": clamp_int(max_continuations, DEFAULT_MAX_CONTINUATIONS, 1, 50),
+        "max_continuations": clamp_int(max_continuations, DEFAULT_MAX_CONTINUATIONS, 1, 100),
         "max_no_progress": clamp_int(max_no_progress, DEFAULT_MAX_NO_PROGRESS, 1, 10),
-        "last_progress_hash": "",
+        "last_transcript_offset": 0,
+        "last_workspace_hash": "",
         "notified_boss_state": "",
     }
 
     def _mut(ledger: dict[str, Any]):
         ledger["goals"][pane_id] = record
+        if register_steered_tab and pane_id != set_by and pane_id not in (ledger.get("owned_workers") or {}):
+            bentry = (ledger.get("boss_by_tab") or {}).get(register_steered_tab)
+            if isinstance(bentry, dict) and bentry.get("pane_id") == set_by:
+                steered = list(bentry.get("steered_panes") or [])
+                if pane_id not in steered:
+                    steered.append(pane_id)
+                    bentry["steered_panes"] = steered
         return record, True
 
     return update_ledger(_mut)
@@ -1665,6 +2196,7 @@ def tool_goal_set(args: dict[str, Any]) -> dict[str, Any]:
     if not valid_pane_id(target_pane):
         return {"ok": False, "error": "valid pane_id is required"}
 
+    steered_tab = ""
     if target_pane != self_pane:
         ledger = load_ledger()
         if not is_live_boss(self_pane, panes, agents, ledger):
@@ -1675,10 +2207,18 @@ def tool_goal_set(args: dict[str, Any]) -> dict[str, Any]:
         in_scope, scope_err = pane_in_boss_scope(target_pane, self_pane, panes, agents, ledger)
         if not in_scope:
             return {"ok": False, "error": scope_err}
+        steered_tab = pane_tab_id(self_pane, panes, agents)
 
-    max_cont = clamp_int(args.get("max_continuations"), DEFAULT_MAX_CONTINUATIONS, 1, 50)
+    max_cont = clamp_int(args.get("max_continuations"), DEFAULT_MAX_CONTINUATIONS, 1, 100)
     max_np = clamp_int(args.get("max_no_progress"), DEFAULT_MAX_NO_PROGRESS, 1, 10)
-    rec = _set_goal_in_ledger(target_pane, goal_text, set_by=self_pane, max_continuations=max_cont, max_no_progress=max_np)
+    rec = _set_goal_in_ledger(
+        target_pane,
+        goal_text,
+        set_by=self_pane,
+        max_continuations=max_cont,
+        max_no_progress=max_np,
+        register_steered_tab=steered_tab,
+    )
     run_nucleon(
         [
             "pane",
@@ -1735,7 +2275,8 @@ def tool_goal_close(args: dict[str, Any]) -> dict[str, Any]:
             "no_progress_streak": int(cur.get("no_progress_streak") or 0),
             "max_continuations": int(cur.get("max_continuations") or DEFAULT_MAX_CONTINUATIONS),
             "max_no_progress": int(cur.get("max_no_progress") or DEFAULT_MAX_NO_PROGRESS),
-            "last_progress_hash": str(cur.get("last_progress_hash") or ""),
+            "last_transcript_offset": int(cur.get("last_transcript_offset") or 0),
+            "last_workspace_hash": str(cur.get("last_workspace_hash") or ""),
             "notified_boss_state": str(cur.get("notified_boss_state") or ""),
         }
         ledger["goals"][target_pane] = updated
@@ -1884,7 +2425,7 @@ def tool_spawn_harness(args: dict[str, Any]) -> dict[str, Any]:
                     new_pane_id,
                     task or initial_prompt,
                     set_by=origin_pane,
-                    max_continuations=clamp_int(args.get("max_continuations"), DEFAULT_MAX_CONTINUATIONS, 1, 50),
+                    max_continuations=clamp_int(args.get("max_continuations"), DEFAULT_MAX_CONTINUATIONS, 1, 100),
                     max_no_progress=clamp_int(args.get("max_no_progress"), DEFAULT_MAX_NO_PROGRESS, 1, 10),
                 )
             meta_tokens.extend([
@@ -2228,7 +2769,8 @@ def tool_orch_report_result(args: dict[str, Any]) -> dict[str, Any]:
             "no_progress_streak": int(cur.get("no_progress_streak") or 0),
             "max_continuations": int(cur.get("max_continuations") or DEFAULT_MAX_CONTINUATIONS),
             "max_no_progress": int(cur.get("max_no_progress") or DEFAULT_MAX_NO_PROGRESS),
-            "last_progress_hash": str(cur.get("last_progress_hash") or ""),
+            "last_transcript_offset": int(cur.get("last_transcript_offset") or 0),
+            "last_workspace_hash": str(cur.get("last_workspace_hash") or ""),
             "notified_boss_state": goal_state if notify_parent else str(cur.get("notified_boss_state") or ""),
         }
         return None, True
@@ -2377,7 +2919,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Boss only (step 2 of 2, on by default for the boss unless [session] boss_approve_prompts=false): "
             "re-reads the pane and refuses if no longer blocked or if the prompt changed since read_blocker. "
-            "Choices: approve_once, deny, answer, or escalate_to_user (never always-allow, trust-all, or mode changes). "
+            "approve_once presses a key ONLY when the highlighted option is positively a one-time approval (refuses and marks needs_user otherwise). "
+            "answer is allowed ONLY on real question dialogs (never permission/trust dialogs), with numeric options resolved to text before checking. "
             + RESERVED_FOR_USER_GUIDANCE
         ),
         "inputSchema": {
@@ -2429,7 +2972,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "goal": {"type": "string"},
                 "pane_id": {"type": "string", "description": "Target pane ID (defaults to your own pane; boss may set for scoped siblings/workers)."},
-                "max_continuations": {"type": "integer", "description": "Overall continuation cap (default 12, max 50)."},
+                "max_continuations": {"type": "integer", "description": "Overall continuation cap (default 40, max 100)."},
                 "max_no_progress": {"type": "integer", "description": "Stop after N consecutive continuations with no progress (default 3)."},
             },
             "required": ["goal"],

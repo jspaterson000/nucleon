@@ -58,7 +58,8 @@ coordinate with, and direct sibling panes and spawned workers across harnesses
 ## 3. Run-to-End Goals & Harness Stop Hooks
 
 - Sessions with no open goal behave normally.
-- When a boss or worker has an open goal (`goal_set` or default on `orch_spawn_worker`), it runs to completion until `goal_close(status='done')` / `orch_report_result`, `needs_user`, user `Esc`/`Ctrl+C` (or sidebar **Stop goal**), 3 consecutive continuations without progress, or the overall continuation cap (default 12).
+- When a boss or worker has an open goal (`goal_set` or default on `orch_spawn_worker`), it runs to completion until `goal_close(status='done')` / `orch_report_result`, `needs_user`, user `Esc`/`Ctrl+C` (or sidebar **Stop goal**), 3 consecutive continuations with no real progress (substantive tool calls or file changes), or the overall continuation cap (default 40).
+- **Waiting boss / background tasks**: while a worker/steered pane is actively working on an open goal (or a session has its own pending background task/subagent), the Stop hook lets it stop quietly while keeping its goal open; worker finish, block, pause, or death wakes the boss (`nucleon-titles` wakes an idle boss when a worker blocks on a prompt or closes unexpectedly).
 - **Enforcement by harness**:
   - **Claude Code**, **Codex**, **Antigravity (`agy`)**: enforced by each harness's native `Stop` hook (`nucleon-stop-hook`).
   - **OpenCode**, **DeepSeek (`dsh`)**: no native blocking `Stop` hook; the boss's `orch_wait_workers` re-prompts idle workers whose goal is still open (never nudging `paused` or `needs_user` panes).

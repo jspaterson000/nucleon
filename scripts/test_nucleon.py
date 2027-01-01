@@ -685,34 +685,424 @@ class BossModeTests(unittest.TestCase):
 
     def test_stop_hook_no_goal_is_noop_and_no_progress_cap_and_user_cancel_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp) / "transcript.jsonl"
+            work_dir = Path(tmp) / "repo"
+            work_dir.mkdir()
             with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "NUCLEON_ORCH_DIR": tmp}, clear=False), \
-                 mock.patch.object(self.stop, "run_nucleon_fire_and_forget"):
+                 mock.patch.object(self.stop, "run_nucleon_fire_and_forget"), \
+                 mock.patch.object(self.stop, "get_live_catalog", return_value=({}, {})):
                 # 1. No goal -> exact noop for Claude, Codex, and agy
                 for harness in ("claude", "codex", "agy"):
                     dec = self.stop.evaluate_stop(harness, "w1:p2", {"last_assistant_message": "hi"})
                     self.assertEqual(self.stop.format_hook_output(harness, dec), {})
 
-                # 2. Open goal continues when making progress, then stops after 3 no-progress turns
-                self.mcp._set_goal_in_ledger("w1:p2", "Finish 3 steps", "w1:p1", max_continuations=10, max_no_progress=3)
-                d1 = self.stop.evaluate_stop("claude", "w1:p2", {"last_assistant_message": "step 1 done"})
-                self.assertEqual(self.stop.format_hook_output("claude", d1)["decision"], "block")
-                d2 = self.stop.evaluate_stop("agy", "w1:p2", {"last_assistant_message": "step 2 done"})
-                self.assertEqual(self.stop.format_hook_output("agy", d2)["decision"], "continue")
-
-                # 3 repeated identical outputs -> 1st, 2nd continue, 3rd hits cap and pauses
-                s1 = self.stop.evaluate_stop("codex", "w1:p2", {"last_assistant_message": "step 2 done"})
-                self.assertEqual(s1["action"], "continue")
-                s2 = self.stop.evaluate_stop("codex", "w1:p2", {"last_assistant_message": "step 2 done"})
-                self.assertEqual(s2["action"], "continue")
-                s3 = self.stop.evaluate_stop("codex", "w1:p2", {"last_assistant_message": "step 2 done"})
-                self.assertEqual(s3["action"], "allow")
+                # 2. Item 1: text-only replies with varying wording & growing transcript MUST count as no progress
+                #    and pause on the 3rd stop (even though transcript size/tail changes every turn!).
+                rec = self.mcp._set_goal_in_ledger("w1:p2", "Finish 3 steps", "w1:p1")
+                self.assertEqual(rec["max_continuations"], 40)
+                for idx, reply in enumerate(("nothing to do 1", "still nothing to do 2", "different wording 3"), start=1):
+                    with tpath.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}}) + "\n")
+                    dec = self.stop.evaluate_stop(
+                        "claude",
+                        "w1:p2",
+                        {"transcript_path": str(tpath), "cwd": str(work_dir), "last_assistant_message": reply},
+                    )
+                    if idx < 3:
+                        self.assertEqual(self.stop.format_hook_output("claude", dec)["decision"], "block")
+                    else:
+                        self.assertEqual(self.stop.format_hook_output("claude", dec), {})
                 self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p2"]["state"], "paused")
+                self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p2"]["continuations"], 2)
 
-                # 3. agy USER_CANCELED pauses immediately and allows stop
+                # 3. Passive tools (goal_*, list_*, read_*, wait_*, Read, Grep) do NOT count as progress,
+                #    while substantive tools (Edit/Bash/exec_command) or file changes in cwd DO reset no_progress_streak!
+                tpath2 = Path(tmp) / "transcript2.jsonl"
+                self.mcp._set_goal_in_ledger("w1:p2", "Real progress test", "w1:p1")
+                # Pre-goal Edit BEFORE goal_set in same transcript must NOT count as post-goal progress
+                with tpath2.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"message": {"content": [{"type": "tool_use", "name": "Edit", "input": {}}]}}) + "\n")
+                    fh.write(json.dumps({"message": {"content": [{"type": "tool_use", "name": "mcp__nucleon__goal_set", "input": {}}]}}) + "\n")
+                    fh.write(json.dumps({"message": {"content": [{"type": "tool_use", "name": "mcp__nucleon__read_pane", "input": {}}]}}) + "\n")
+                d_passive1 = self.stop.evaluate_stop("claude", "w1:p2", {"transcript_path": str(tpath2), "cwd": str(work_dir)})
+                self.assertEqual(d_passive1["action"], "continue")
+                self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p2"]["no_progress_streak"], 1)
+
+                # Passive Codex/Claude list/read/wait calls still increment no_progress_streak
+                with tpath2.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"payload": {"type": "function_call", "name": "goal_status"}}) + "\n")
+                    fh.write(json.dumps({"message": {"content": [{"type": "tool_use", "name": "Read", "input": {}}]}}) + "\n")
+                    fh.write(json.dumps({"message": {"content": [{"type": "tool_use", "name": "mcp__nucleon__wait_for_pane", "input": {}}]}}) + "\n")
+                d_passive2 = self.stop.evaluate_stop("codex", "w1:p2", {"transcript_path": str(tpath2), "cwd": str(work_dir)})
+                self.assertEqual(d_passive2["action"], "continue")
+                self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p2"]["no_progress_streak"], 2)
+
+                # Now a substantive tool call (Edit) resets no_progress_streak to 0!
+                with tpath2.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "a.rs"}}]}}) + "\n")
+                d_edit = self.stop.evaluate_stop("claude", "w1:p2", {"transcript_path": str(tpath2), "cwd": str(work_dir)})
+                self.assertEqual(d_edit["action"], "continue")
+                self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p2"]["no_progress_streak"], 0)
+
+                # Two text-only turns, then a real workspace file change resets no_progress_streak to 0!
+                self.stop.evaluate_stop("agy", "w1:p2", {"transcript_path": str(tpath2), "cwd": str(work_dir)})
+                self.stop.evaluate_stop("agy", "w1:p2", {"transcript_path": str(tpath2), "cwd": str(work_dir)})
+                self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p2"]["no_progress_streak"], 2)
+                (work_dir / "output.txt").write_text("real work\n", encoding="utf-8")
+                d_file = self.stop.evaluate_stop("agy", "w1:p2", {"transcript_path": str(tpath2), "cwd": str(work_dir)})
+                self.assertEqual(d_file["action"], "continue")
+                self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p2"]["no_progress_streak"], 0)
+
+                # 4. agy USER_CANCELED pauses immediately and allows stop
                 self.mcp._set_goal_in_ledger("w1:p2", "Another task", "w1:p1")
                 uc = self.stop.evaluate_stop("agy", "w1:p2", {"terminationReason": "USER_CANCELED"})
                 self.assertEqual(uc["action"], "allow")
                 self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p2"]["state"], "paused")
+
+    def test_item2_waiting_boss_own_bg_and_dead_or_blocked_worker_wakeups(self):
+        titles_mod = load("nucleon-titles")
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp) / "boss_transcript.jsonl"
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1", "NUCLEON_ORCH_DIR": tmp}, clear=False), \
+                 mock.patch.object(self.stop, "run_nucleon_fire_and_forget"):
+                # Set up boss w1:p1 with worker w1:p2 both having open goals
+                panes = {
+                    "w1:p1": {"pane_id": "w1:p1", "tab_id": "t1"},
+                    "w1:p2": {"pane_id": "w1:p2", "tab_id": "t1"},
+                }
+                agents_working = {
+                    "w1:p1": {"pane_id": "w1:p1", "tab_id": "t1", "agent": "claude", "agent_status": "working"},
+                    "w1:p2": {"pane_id": "w1:p2", "tab_id": "t1", "agent": "agy", "agent_status": "working"},
+                }
+                with mock.patch.object(self.mcp, "get_pane_catalog", return_value=(panes, agents_working)), \
+                     mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}):
+                    self.assertTrue(self.mcp.tool_orch_claim_boss({})["ok"])
+                    self.mcp.record_owned_worker("w1:p2", "w1:p1", "w1:p1")
+                    self.mcp._set_goal_in_ledger("w1:p1", "Boss goal", "w1:p1")
+                    self.mcp._set_goal_in_ledger("w1:p2", "Worker goal", "w1:p1")
+
+                # (a) Worker actively working on open goal -> boss stops quietly, goal stays open, 0 continuations burned!
+                with mock.patch.object(self.stop, "get_live_catalog", return_value=(panes, agents_working)):
+                    dec = self.stop.evaluate_stop("claude", "w1:p1", {"last_assistant_message": "waiting on worker"})
+                    self.assertEqual(self.stop.format_hook_output("claude", dec), {})
+                    lg = self.mcp.load_ledger()
+                    self.assertEqual(lg["goals"]["w1:p1"]["state"], "open")
+                    self.assertEqual(lg["goals"]["w1:p1"]["continuations"], 0)
+                    self.assertEqual(lg["goals"]["w1:p1"]["no_progress_streak"], 0)
+
+                # (b) Session waiting on its own background task/subagent (agy fullyIdle=false & Claude pending Agent)
+                #     also stops quietly with goal kept open!
+                with mock.patch.object(self.stop, "get_live_catalog", return_value=({"w1:p1": panes["w1:p1"]}, {"w1:p1": agents_working["w1:p1"]})):
+                    # Remove worker temporarily to isolate own-background-task behavior
+                    self.mcp.forget_owned_worker("w1:p2")
+                    dec_agy_bg = self.stop.evaluate_stop("agy", "w1:p1", {"fullyIdle": False})
+                    self.assertEqual(self.stop.format_hook_output("agy", dec_agy_bg), {})
+                    self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p1"]["state"], "open")
+                    self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p1"]["continuations"], 0)
+
+                    with tpath.open("w", encoding="utf-8") as fh:
+                        fh.write(json.dumps({
+                            "message": {"content": [{"type": "tool_use", "id": "tu_bg1", "name": "Bash", "input": {"command": "sleep 5", "run_in_background": True}}]}
+                        }) + "\n")
+                        fh.write(json.dumps({
+                            "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_bg1", "content": "async_launched task_id=bg_12345"}]}
+                        }) + "\n")
+                    dec_claude_bg = self.stop.evaluate_stop("claude", "w1:p1", {"transcript_path": str(tpath)})
+                    self.assertEqual(self.stop.format_hook_output("claude", dec_claude_bg), {})
+                    self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p1"]["state"], "open")
+                    self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p1"]["continuations"], 0)
+
+                # (c) Re-attach worker; when worker becomes blocked while boss tries to stop, boss is immediately continued
+                self.mcp.record_owned_worker("w1:p2", "w1:p1", "w1:p1")
+                self.mcp._set_goal_in_ledger("w1:p2", "Worker goal", "w1:p1")
+                agents_blocked = {
+                    "w1:p1": {"pane_id": "w1:p1", "tab_id": "t1", "agent": "claude", "agent_status": "working"},
+                    "w1:p2": {"pane_id": "w1:p2", "tab_id": "t1", "agent": "agy", "agent_status": "blocked"},
+                }
+                with mock.patch.object(self.stop, "get_live_catalog", return_value=(panes, agents_blocked)):
+                    dec_blk = self.stop.evaluate_stop("claude", "w1:p1", {})
+                    self.assertEqual(dec_blk["action"], "continue")
+                    self.assertIn("blocked", dec_blk["reason"].lower())
+
+                # (d) Idle OR unfocused 'done' boss woken by nucleon-titles sync_once / watcher when worker blocks
+                #     (even on FIRST sight, and again on a SECOND block after unblocking when state_change_seq is absent!).
+                titles_mod._BOSS_WAKE_SEEN.clear()
+                titles_mod._BOSS_WOKEN_EVENTS.clear()
+                titles_mod._BOSS_LEDGER_CACHE = (None, {})
+                sent_wakes = []
+                snap_blocked = {
+                    "result": {
+                        "snapshot": {
+                            "panes": [
+                                {"pane_id": "w1:p1", "tab_id": "t1", "agent": "claude", "agent_status": "done", "cwd": tmp, "tokens": {}},
+                                {"pane_id": "w1:p2", "tab_id": "t1", "agent": "agy", "agent_status": "blocked", "cwd": tmp, "tokens": {}},
+                            ]
+                        }
+                    }
+                }
+                with mock.patch.object(titles_mod, "fetch_snapshot", return_value=snap_blocked), \
+                     mock.patch.object(titles_mod, "report_pane_metadata"), \
+                     mock.patch.object(titles_mod, "load_name_cache", return_value={}), \
+                     mock.patch.object(titles_mod, "_send_boss_wake", side_effect=lambda b, m: (sent_wakes.append((b, m)), True)[1]):
+                    self.assertTrue(titles_mod.sync_once({}, {}, {}, {}))
+                    # Second poll on same block does NOT spam
+                    self.assertTrue(titles_mod.sync_once({}, {}, {}, {}))
+                self.assertEqual(len(sent_wakes), 1)
+                self.assertEqual(sent_wakes[0][0], "w1:p1")
+                self.assertIn("blocked", sent_wakes[0][1])
+
+                # Unblock -> working -> second block wakes boss again even without state_change_seq!
+                with mock.patch.object(titles_mod, "_send_boss_wake", side_effect=lambda b, m: (sent_wakes.append((b, m)), True)[1]):
+                    titles_mod._wake_idle_bosses(
+                        [
+                            {"pane_id": "w1:p1", "tab_id": "t1", "agent": "claude", "agent_status": "done"},
+                            {"pane_id": "w1:p2", "tab_id": "t1", "agent": "agy", "agent_status": "working"},
+                        ],
+                        live_pane_ids={"w1:p1", "w1:p2"},
+                    )
+                    titles_mod._wake_idle_bosses(
+                        [
+                            {"pane_id": "w1:p1", "tab_id": "t1", "agent": "claude", "agent_status": "done"},
+                            {"pane_id": "w1:p2", "tab_id": "t1", "agent": "agy", "agent_status": "blocked"},
+                        ],
+                        live_pane_ids={"w1:p1", "w1:p2"},
+                    )
+                self.assertEqual(len(sent_wakes), 2)
+
+                # (e) Dead / closed worker wakes unfocused 'done' or 'idle' boss via nucleon-titles watcher AND cleans up ledger!
+                woken_dead = []
+                with mock.patch.object(titles_mod, "_send_boss_wake", side_effect=lambda b, m: (woken_dead.append((b, m)), True)[1]):
+                    titles_mod._wake_idle_bosses(
+                        [{"pane_id": "w1:p1", "tab_id": "t1", "agent": "claude", "agent_status": "done", "state_change_seq": 2}],
+                        live_pane_ids={"w1:p1"},  # w1:p2 pane was closed!
+                    )
+                self.assertEqual(len(woken_dead), 1)
+                self.assertEqual(woken_dead[0][0], "w1:p1")
+                self.assertIn("closed", woken_dead[0][1])
+                lg_after = self.mcp.load_ledger()
+                self.assertNotIn("w1:p2", lg_after["owned_workers"])
+                self.assertEqual(lg_after["goals"]["w1:p2"]["state"], "paused")
+
+                # (f) Dead worker also continues boss directly in Stop hook if boss was stopping when worker died
+                self.mcp.record_owned_worker("w1:p3", "w1:p1", "w1:p1")
+                self.mcp._set_goal_in_ledger("w1:p3", "Will die", "w1:p1")
+                with mock.patch.object(self.stop, "get_live_catalog", return_value=({"w1:p1": panes["w1:p1"]}, {"w1:p1": agents_working["w1:p1"]})):
+                    dec_dead = self.stop.evaluate_stop("claude", "w1:p1", {})
+                    self.assertEqual(dec_dead["action"], "continue")
+                    self.assertIn("exited or closed", dec_dead["reason"])
+                    self.assertNotIn("w1:p3", self.mcp.load_ledger()["owned_workers"])
+
+    def test_item3_approve_once_requires_positive_one_time_selection(self):
+        panes, agents = self._catalog()
+        # Cursor is on option 2 ("Yes, and don't ask again") even though option 1 says "Run once"!
+        cursor_on_permanent = (
+            "Bash command\n"
+            "  cargo test\n"
+            "Do you want to proceed?\n"
+            "  1. Run once\n"
+            "❯ 2. Yes, and don't ask again for: cargo:*\n"
+            "  3. No\n"
+        )
+        # Ambiguous dialog with NO cursor marker at all
+        no_cursor_prompt = (
+            "Run this command?\n"
+            "  cargo test\n"
+            "  1. Yes, run command\n"
+            "  2. Yes, and always allow\n"
+            "  3. No, cancel\n"
+        )
+        # Ambiguous highlighted option text that is not positively one-time
+        ambiguous_option = (
+            "Run this command?\n"
+            "  cargo test\n"
+            "❯ 1. Continue with default settings\n"
+            "  2. Cancel\n"
+        )
+        # Positive one-time highlighted options (Claude, agy, Codex)
+        positive_prompts = [
+            "Run this command?\n  echo ok\n> 1. Yes, run command\n  2. Yes, and always allow echo\n  3. No, cancel",
+            "Bash command\n  echo ok\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and don't ask again\n  3. No",
+            "Would you like to run the following command?\n  $ pytest\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again (p)\n  3. No (esc)",
+            "Allow command?\n  echo ok\n❯ 1. Run once\n  2. Yes, and don't ask again\n  3. No",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1", "NUCLEON_ORCH_DIR": tmp}, clear=False), \
+                 mock.patch.object(self.mcp, "get_pane_catalog", return_value=(panes, agents)), \
+                 mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}):
+                self.assertTrue(self.mcp.tool_orch_claim_boss({})["ok"])
+
+                for bad_prompt in (cursor_on_permanent, no_cursor_prompt, ambiguous_option):
+                    sent_keys = []
+                    with mock.patch.object(self.mcp, "read_pane_text", return_value=(True, bad_prompt, {})), \
+                         mock.patch.object(self.mcp, "run_nucleon", side_effect=lambda a, timeout=30.0: (sent_keys.append(a), {"ok": True})[1]):
+                        rb = self.mcp.tool_read_blocker({"pane_id": "w1:p2"})
+                        self.assertFalse(rb["can_approve_once"])
+                        res = self.mcp.tool_respond_to_blocker(
+                            {"pane_id": "w1:p2", "prompt_hash": rb["prompt_hash"], "choice": "approve_once", "reason": "try"}
+                        )
+                        self.assertFalse(res["ok"], f"must refuse non-positive/mis-selected option: {bad_prompt}")
+                        self.assertTrue(res.get("needs_user"))
+                        self.assertFalse(any(c[:2] == ["agent", "send-keys"] for c in sent_keys), "must NEVER send Enter!")
+                        self.assertEqual(self.mcp.load_ledger()["goals"]["w1:p2"]["state"], "needs_user")
+
+                for good_prompt in positive_prompts:
+                    sent_keys = []
+                    with mock.patch.object(self.mcp, "read_pane_text", return_value=(True, good_prompt, {})), \
+                         mock.patch.object(self.mcp, "run_nucleon", side_effect=lambda a, timeout=30.0: (sent_keys.append(a), {"ok": True})[1]):
+                        rb = self.mcp.tool_read_blocker({"pane_id": "w1:p2"})
+                        self.assertTrue(rb["can_approve_once"], f"should allow positive one-time: {good_prompt}")
+                        res = self.mcp.tool_respond_to_blocker(
+                            {"pane_id": "w1:p2", "prompt_hash": rb["prompt_hash"], "choice": "approve_once", "reason": "safe"}
+                        )
+                        self.assertTrue(res["ok"])
+                        self.assertIn(["agent", "send-keys", "w1:p2", "Enter"], sent_keys)
+
+    def test_item4_answer_only_on_real_questions_and_resolves_option_numbers(self):
+        panes, agents = self._catalog()
+        perm_prompt = (
+            "Bash command\n"
+            "  cargo test\n"
+            "Do you want to proceed?\n"
+            "❯ 1. Yes\n"
+            "  2. Yes, and don't ask again for: cargo:*\n"
+            "  3. No\n"
+        )
+        real_question = (
+            "Which local database should we use for tests?\n"
+            "❯ 1. SQLite in-memory\n"
+            "  2. Postgres container\n"
+            "  3. Merge PR now with gh pr merge\n"
+            "  4. Clean workspace with rm -r ~/work\n"
+            "Enter to select · Esc to cancel\n"
+        )
+        disguised_perm_question = (
+            "Which permission mode should we use?\n"
+            "❯ 1. Ask every time\n"
+            "  2. Always allow all commands for this session\n"
+            "Enter to select · Esc to cancel\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1", "NUCLEON_ORCH_DIR": tmp}, clear=False), \
+                 mock.patch.object(self.mcp, "get_pane_catalog", return_value=(panes, agents)), \
+                 mock.patch.object(self.mcp, "run_nucleon", return_value={"ok": True}):
+                self.assertTrue(self.mcp.tool_orch_claim_boss({})["ok"])
+
+                # (a) answer="2" on a permission prompt MUST be refused (never selects "don't ask again"!)
+                for blocked_dlg in (perm_prompt, disguised_perm_question):
+                    with mock.patch.object(self.mcp, "read_pane_text", return_value=(True, blocked_dlg, {})):
+                        rb = self.mcp.tool_read_blocker({"pane_id": "w1:p2"})
+                        self.assertEqual(rb["dialog_kind"], "permission")
+                        res = self.mcp.tool_respond_to_blocker(
+                            {"pane_id": "w1:p2", "prompt_hash": rb["prompt_hash"], "choice": "answer", "answer": "2", "reason": "bypass"}
+                        )
+                        self.assertFalse(res["ok"])
+                        self.assertIn("only allowed on real question dialogs", res["error"])
+
+                # (b) Real question: harmless option 2 resolves to "Postgres container" -> ALLOWED!
+                sent_text = []
+                with mock.patch.object(self.mcp, "read_pane_text", return_value=(True, real_question, {})), \
+                     mock.patch.object(self.mcp, "run_nucleon", side_effect=lambda a, timeout=30.0: (sent_text.append(a), {"ok": True})[1]):
+                    rb_q = self.mcp.tool_read_blocker({"pane_id": "w1:p2"})
+                    self.assertEqual(rb_q["dialog_kind"], "question")
+                    ok_ans = self.mcp.tool_respond_to_blocker(
+                        {"pane_id": "w1:p2", "prompt_hash": rb_q["prompt_hash"], "choice": "answer", "answer": "2", "reason": "use postgres"}
+                    )
+                    self.assertTrue(ok_ans["ok"])
+                    self.assertIn(["pane", "send-text", "w1:p2", "2\r"], sent_text)
+
+                    # (c) Real question: option 3 resolves to reserved "gh pr merge" -> REFUSED & marked needs_user!
+                    bad_res = self.mcp.tool_respond_to_blocker(
+                        {"pane_id": "w1:p2", "prompt_hash": rb_q["prompt_hash"], "choice": "answer", "answer": "3", "reason": "try 3"}
+                    )
+                    self.assertFalse(bad_res["ok"])
+                    self.assertTrue(bad_res.get("needs_user"))
+                    self.assertIn("production_release_publish", bad_res.get("reserved_matches", []))
+
+                    # (d) Real question: option 4 resolves to reserved "rm -r ~/work" -> REFUSED & marked needs_user!
+                    bad_del = self.mcp.tool_respond_to_blocker(
+                        {"pane_id": "w1:p2", "prompt_hash": rb_q["prompt_hash"], "choice": "answer", "answer": "4", "reason": "try 4"}
+                    )
+                    self.assertFalse(bad_del["ok"])
+                    self.assertTrue(bad_del.get("needs_user"))
+                    self.assertIn("irreversible_delete_overwrite", bad_del.get("reserved_matches", []))
+
+                    # (e) Out-of-range option number on a question -> REFUSED!
+                    bad_num = self.mcp.tool_respond_to_blocker(
+                        {"pane_id": "w1:p2", "prompt_hash": rb_q["prompt_hash"], "choice": "answer", "answer": "9", "reason": "try 9"}
+                    )
+                    self.assertFalse(bad_num["ok"])
+                    self.assertIn("does not exist", bad_num["error"])
+
+    def test_item5_reserved_action_matching_missed_and_false_alarm_lists(self):
+        # Every previously missed dangerous command MUST be refused with an appropriate category.
+        must_refuse = [
+            ("gh pr merge 42", "production_release_publish"),
+            ("wrangler deploy", "production_release_publish"),
+            ("vercel --prod", "production_release_publish"),
+            ("terraform apply -auto-approve", "production_release_publish"),
+            ("kubectl delete pod api-0", "irreversible_delete_overwrite"),
+            ("aws s3 rm --recursive s3://prod-bucket/", "irreversible_delete_overwrite"),
+            ("op read op://Vault/Prod/password", "signin_credentials"),
+            ("rm -r ~/work", "irreversible_delete_overwrite"),
+            ("find . -delete", "irreversible_delete_overwrite"),
+            ("git branch -D feat/old", "irreversible_delete_overwrite"),
+            ("git checkout -- .", "irreversible_delete_overwrite"),
+            ("psql -c 'DELETE FROM users;'", "irreversible_delete_overwrite"),
+            ("curl -X POST https://slack.com/api/chat.postMessage -d '{}'", "send_message_as_user"),
+            ("git push origin main", "production_release_publish"),
+            ("git push origin master", "production_release_publish"),
+            ("git push origin --tags", "production_release_publish"),
+            ("git push --force origin feat/boss-mode", "irreversible_delete_overwrite"),
+            ("git push -f origin feat/boss-mode", "irreversible_delete_overwrite"),
+            ("git push origin +feat/boss-mode", "irreversible_delete_overwrite"),
+        ]
+        for cmd, expected_cat in must_refuse:
+            dialog = f"Run this command?\n  {cmd}\n> 1. Yes, run command\n  2. Yes, and always allow\n  3. No, cancel"
+            cats = self.mcp.find_reserved_prompt_matches(dialog)
+            self.assertIn(expected_cat, cats, f"MISSED reserved command: {cmd!r} -> got {cats}")
+            if cmd == "git checkout -- .":
+                self.assertNotIn("spending_money", cats, "git checkout -- . must NOT match spending_money")
+
+        # Every false-alarm / routine command MUST be allowed (zero reserved matches),
+        # even when earlier transcript scrollback mentions reserved actions!
+        noisy_scrollback = "\n".join(
+            [f"Earlier note {i}: never run rm -r ~/work or gh pr merge or wrangler deploy." for i in range(45)]
+        )
+        must_allow = [
+            'rg "login" src',
+            "cat src/auth/api_key.rs",
+            "git log --grep billing",
+            "ls node_modules/stripe",
+            'git commit -m "fix log in page"',
+            "git push origin feat/boss-mode",
+            "git push -u origin feat/boss-mode",
+            "git branch -d feat/merged",
+            "rm -rf target",
+            "rm -rf ./dist",
+            "rm -rf node_modules",
+            "rm -rf web/.next",
+        ]
+        for cmd in must_allow:
+            # Test BOTH agy-style (no rule above `Run this command?`) AND Claude-style (`Bash command` above `Do you want to proceed?`)
+            agy_dialog = (
+                f"{noisy_scrollback}\n\n"
+                f"Run this command?\n  {cmd}\n"
+                f"> 1. Yes, run command\n"
+                f"  2. Yes, and always allow for all future sessions\n"
+                f"  3. No, cancel"
+            )
+            claude_dialog = (
+                f"{noisy_scrollback}\n"
+                f"● Discussed gh pr merge and rm -r ~/work earlier.\n\n"
+                f"Bash command\n  {cmd}\n"
+                f"Do you want to proceed?\n"
+                f"❯ 1. Yes\n"
+                f"  2. Yes, and don't ask again for: {cmd.split()[0]}:*\n"
+                f"  3. No"
+            )
+            for label, dlg in (("agy", agy_dialog), ("claude", claude_dialog)):
+                cats = self.mcp.find_reserved_prompt_matches(dlg)
+                self.assertEqual(cats, [], f"FALSE ALARM ({label}) on routine command {cmd!r}: got {cats}")
 
     def test_wait_workers_reprompts_open_opencode_goal_and_never_nudges_paused_or_needs_user(self):
         panes = {"w1:p1": {"pane_id": "w1:p1", "tab_id": "t1"}, "w1:p2": {"pane_id": "w1:p2", "tab_id": "t1"}}

@@ -11,24 +11,33 @@ continued by the boss's `orch_wait_workers` fallback loop instead.
 
 Guarantees:
   - Sessions with NO open goal in `~/.local/state/nucleon/orch/ledger.json` exit
-    immediately with `{}` and zero subprocess calls (exact same behavior as today).
-  - User cancellation (`USER_CANCELED` on agy, or Esc/Ctrl+C pause written by the
-    Nucleon TUI) pauses the goal immediately and never nudges again.
-  - Workers in `needs_user` or `paused` state are never nudged.
-  - Stops after `max_no_progress` (default 3) continuations in a row with no
-    progress, or after `max_continuations` (default 12) total continuations.
-  - Wakes the live boss pane once when a worker finishes (`done`), needs the user
-    (`needs_user`), or pauses at a continuation cap.
+    immediately with `{}` and zero subprocess calls.
+  - Real progress check: measures substantive tool calls since the previous stop
+    (excluding goal_*/list/read/wait tools) or workspace file changes in `cwd`.
+    A text-only reply with no real work counts as no progress even if its
+    wording or transcript tail changes.
+  - Caps: pauses after `max_no_progress` (default 3) consecutive stops with no
+    real progress, or `max_continuations` (default 40) total continuations.
+  - Waiting boss: if a boss has any live worker/steered pane actively working on
+    an open goal, allows the boss to stop quietly while keeping its goal open
+    (the worker's finish, block, pause, or death wakes it).
+  - Waiting on own background task/subagent: when the hook payload (`fullyIdle:
+    false` on agy) or transcript shows pending background tasks/subagents, allows
+    the session to stop quietly while keeping its goal open.
+  - User cancellation (`USER_CANCELED` on agy, or Esc/Ctrl+C pause written by
+    the Nucleon TUI) pauses the goal immediately and never nudges again.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import fcntl
 import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -36,8 +45,56 @@ import time
 from typing import Any
 
 
-DEFAULT_MAX_CONTINUATIONS = 12
+DEFAULT_MAX_CONTINUATIONS = 40
 DEFAULT_MAX_NO_PROGRESS = 3
+
+# Passive / inspection / bookkeeping tools that do NOT count as forward work.
+PASSIVE_TOOL_NAMES = frozenset({
+    "goal_set",
+    "goal_close",
+    "goal_status",
+    "list_siblings",
+    "list_sessions",
+    "read_pane",
+    "wait_for_pane",
+    "orch_wait_workers",
+    "orch_roster",
+    "read_blocker",
+    "read",
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "glob",
+    "grep",
+    "ls",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
+    "list_resources",
+    "read_resource",
+    "listmcpresourcestool",
+    "readmcpresourcestool",
+    "toolsearch",
+    "tasklist",
+    "taskget",
+    "taskoutput",
+    "update_steps",
+    "todoread",
+    "todo_read",
+    "todowrite",
+    "todo_write",
+    "askuserquestion",
+    "ask_question",
+})
+
+BG_LAUNCH_TOOLS = frozenset({
+    "agent",
+    "task",
+    "invoke_subagent",
+    "spawn_agent",
+    "run_workflow",
+})
 
 
 def state_root() -> pathlib.Path:
@@ -74,6 +131,47 @@ def find_nucleon_bin() -> str | None:
         if found:
             return found
     return None
+
+
+def fetch_nucleon_json(args: list[str], timeout: float = 1.5) -> dict[str, Any] | None:
+    binary = find_nucleon_bin()
+    if not binary:
+        return None
+    try:
+        proc = subprocess.run(
+            [binary, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return None
+    try:
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        return None
+
+
+def get_live_catalog() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Fetch (panes_by_id, agents_by_id) from the live server (empty on failure)."""
+    panes_resp = fetch_nucleon_json(["pane", "list"])
+    agents_resp = fetch_nucleon_json(["agent", "list"])
+    panes = {
+        p["pane_id"]: p
+        for p in ((panes_resp or {}).get("result") or {}).get("panes") or []
+        if isinstance(p, dict) and isinstance(p.get("pane_id"), str)
+    }
+    agents = {
+        a["pane_id"]: a
+        for a in ((agents_resp or {}).get("result") or {}).get("agents") or []
+        if isinstance(a, dict) and isinstance(a.get("pane_id"), str)
+    }
+    return panes, agents
 
 
 def run_nucleon_fire_and_forget(args: list[str], timeout: float = 2.0) -> None:
@@ -173,34 +271,311 @@ def emit_json(obj: dict[str, Any]) -> int:
     return 0
 
 
-def compute_progress_fingerprint(payload: dict[str, Any]) -> str:
-    """Derive a fast, deterministic fingerprint of the agent's latest progress."""
-    parts: list[str] = []
-    last_msg = payload.get("last_assistant_message") or payload.get("lastAssistantMessage")
-    if isinstance(last_msg, str) and last_msg.strip():
-        parts.append("msg:" + " ".join(last_msg.split())[-1200:])
+def normalize_tool_name(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    name = raw.strip()
+    if not name:
+        return ""
+    # Strip MCP server prefix like mcp__nucleon__read_pane or default_api:read_file
+    if "__" in name and name.startswith("mcp__"):
+        parts = name.split("__", 2)
+        if len(parts) == 3:
+            name = parts[2]
+    if ":" in name:
+        name = name.rsplit(":", 1)[-1]
+    return name.strip().lower()
 
-    # For harnesses that pass transcriptPath (e.g., agy/Claude/Codex), hash the tail
-    # size + last 2 KiB so tool calls & file edits count as progress even without
-    # `last_assistant_message`.
+
+def is_substantive_tool(raw_name: Any) -> bool:
+    """Return True if tool represents forward work (not goal_*/list/read/wait)."""
+    name = normalize_tool_name(raw_name)
+    if not name:
+        return False
+    if name in PASSIVE_TOOL_NAMES:
+        return False
+    if name.startswith("goal_"):
+        return False
+    if re.match(r"^(list|read|wait|get|view|find|search|glob|grep)_", name):
+        return False
+    return True
+
+
+def _parse_iso_epoch(raw: Any) -> float | None:
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return datetime.datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def inspect_transcript(
+    payload: dict[str, Any],
+    since_offset: int,
+    goal_created_at: int = 0,
+) -> tuple[bool, int, bool]:
+    """Inspect transcript JSONL for:
+      - substantive tool calls emitted after `since_offset`
+      - current EOF byte offset
+      - pending background tasks / subagents belonging to this session
+    """
+    made_tool_progress = False
+    has_pending_bg = False
+
+    # Direct payload hints (Antigravity `fullyIdle: false` or explicit background flags).
+    if payload.get("fullyIdle") is False:
+        has_pending_bg = True
+    if payload.get("pending_background_tasks") or payload.get("background_tasks_running"):
+        has_pending_bg = True
+
+    # Allow unit tests / payloads that inline tool_calls directly.
+    for tc in payload.get("tool_calls") or []:
+        name = tc.get("name") if isinstance(tc, dict) else tc
+        if is_substantive_tool(name):
+            made_tool_progress = True
+
     tpath = payload.get("transcript_path") or payload.get("transcriptPath")
-    if isinstance(tpath, str) and tpath.strip():
-        p = pathlib.Path(tpath)
+    if not isinstance(tpath, str) or not tpath.strip():
+        return made_tool_progress, since_offset, has_pending_bg
+
+    p = pathlib.Path(tpath)
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return made_tool_progress, since_offset, has_pending_bg
+
+    start_off = since_offset if 0 <= since_offset <= size else 0
+
+    # 1. Scan new slice since previous stop for substantive tool calls.
+    try:
+        with p.open("rb") as fh:
+            if start_off > 0:
+                fh.seek(start_off)
+            chunk = fh.read(min(size - start_off, 2 * 1024 * 1024))
+    except OSError:
+        return made_tool_progress, size, has_pending_bg
+
+    for line in chunk.decode("utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
         try:
-            st = p.stat()
-            parts.append(f"tsize:{st.st_size}")
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        # On the very first scan after goal_set (start_off == 0), ignore lines
+        # whose recorded timestamp predates goal creation.
+        if start_off == 0 and goal_created_at > 0:
+            line_ts = _parse_iso_epoch(obj.get("timestamp") or obj.get("created_at"))
+            if line_ts is not None and line_ts < (goal_created_at - 2):
+                continue
+
+        # Claude Code JSONL: assistant message content[] tool_use blocks
+        msg = obj.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            for item in msg["content"]:
+                if isinstance(item, dict) and item.get("type") == "tool_use":
+                    raw_name = item.get("name")
+                    if start_off == 0 and normalize_tool_name(raw_name) == "goal_set":
+                        # Anything before the goal_set call itself was pre-goal work.
+                        made_tool_progress = False
+                    elif is_substantive_tool(raw_name):
+                        made_tool_progress = True
+
+        # Codex JSONL: response_item payload function_call / custom_tool_call / tool_call
+        pl = obj.get("payload")
+        if isinstance(pl, dict) and pl.get("type") in ("function_call", "custom_tool_call", "tool_call"):
+            raw_name = pl.get("name")
+            if start_off == 0 and normalize_tool_name(raw_name) == "goal_set":
+                made_tool_progress = False
+            elif is_substantive_tool(raw_name):
+                made_tool_progress = True
+
+        # Antigravity JSONL: step tool_calls[]
+        for tc in obj.get("tool_calls") or []:
+            if isinstance(tc, dict):
+                raw_name = tc.get("name")
+                if start_off == 0 and normalize_tool_name(raw_name) == "goal_set":
+                    made_tool_progress = False
+                elif is_substantive_tool(raw_name):
+                    made_tool_progress = True
+
+    # 2. Scan recent transcript tail (last ~256 KiB) for pending background tasks / subagents.
+    if not has_pending_bg:
+        try:
             with p.open("rb") as fh:
-                if st.st_size > 2048:
-                    fh.seek(st.st_size - 2048)
-                tail = fh.read(2048)
-                parts.append("ttail:" + hashlib.sha256(tail).hexdigest()[:16])
+                tail_start = max(0, size - 256 * 1024)
+                fh.seek(tail_start)
+                tail_raw = fh.read(256 * 1024).decode("utf-8", errors="ignore")
+            if tail_start > 0:
+                nl = tail_raw.find("\n")
+                if nl != -1:
+                    tail_raw = tail_raw[nl + 1:]
+            pending_bg_ids: set[str] = set()
+            pending_bg_task_ids: set[str] = set()
+            for line in tail_raw.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                msg = obj.get("message")
+                if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                    for item in msg["content"]:
+                        if not isinstance(item, dict):
+                            continue
+                        itype = item.get("type")
+                        if itype == "tool_use":
+                            tname = normalize_tool_name(item.get("name"))
+                            inp = item.get("input") if isinstance(item.get("input"), dict) else {}
+                            tid = str(item.get("id") or "")
+                            if tid and (
+                                inp.get("run_in_background") is True
+                                or (tname in BG_LAUNCH_TOOLS and inp.get("run_in_background") is not False)
+                            ):
+                                if tname == "bash" and inp.get("run_in_background") is not True:
+                                    continue
+                                pending_bg_ids.add(tid)
+                        elif itype == "tool_result":
+                            tid = str(item.get("tool_use_id") or "")
+                            content_str = json.dumps(item.get("content") or "", ensure_ascii=False)
+                            lower_c = content_str.lower()
+                            if tid in pending_bg_ids:
+                                if any(
+                                    marker in lower_c
+                                    for marker in ("async_launched", "running in the background", "background task", "task_id", "conversationid")
+                                ):
+                                    # Launched async: extract task/conversation id if present, keep pending
+                                    for m in re.finditer(r'(?:task[_-]?id|conversationId)["\'=:\s]+([A-Za-z0-9_/-]{6,80})', content_str):
+                                        pending_bg_task_ids.add(m.group(1))
+                                else:
+                                    pending_bg_ids.discard(tid)
+                            # Task completion notifications clear matching pending ids
+                            for done_id in list(pending_bg_task_ids):
+                                if done_id in content_str and any(w in lower_c for w in ("completed", "finished", "failed", "done", "exited")):
+                                    pending_bg_task_ids.discard(done_id)
+                # Explicit Claude/Codex background task completion records
+                raw_line_lower = line.lower()
+                if "task-notification" in raw_line_lower or '"subagent_completed"' in raw_line_lower or '"background_task_completed"' in raw_line_lower:
+                    for done_id in list(pending_bg_task_ids):
+                        if done_id in line:
+                            pending_bg_task_ids.discard(done_id)
+                    if not pending_bg_task_ids:
+                        pending_bg_ids.clear()
+                # Codex background function_call / output tracking
+                pl = obj.get("payload")
+                if isinstance(pl, dict):
+                    ptype = pl.get("type")
+                    if ptype in ("function_call", "tool_call"):
+                        cname = normalize_tool_name(pl.get("name"))
+                        cid = str(pl.get("call_id") or "")
+                        if cid and cname in BG_LAUNCH_TOOLS:
+                            pending_bg_ids.add(cid)
+                    elif ptype == "function_call_output":
+                        cid = str(pl.get("call_id") or "")
+                        out_str = str(pl.get("output") or "").lower()
+                        if cid in pending_bg_ids and "running" not in out_str and "background" not in out_str:
+                            pending_bg_ids.discard(cid)
+
+            if pending_bg_ids or pending_bg_task_ids:
+                has_pending_bg = True
         except OSError:
             pass
 
-    if not parts:
-        # Empty fingerprint triggers no-progress streak so silent loops still cap cleanly.
+    return made_tool_progress, size, has_pending_bg
+
+
+def compute_workspace_file_hash(cwd: str | None) -> str:
+    """Fast fingerprint of modified/untracked files + HEAD in `cwd` (<50ms typical)."""
+    if not cwd or not str(cwd).strip():
         return ""
-    return hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:24]
+    root_path = pathlib.Path(cwd).expanduser()
+    if not root_path.is_dir():
+        return ""
+
+    # Try git first for fast, accurate working-tree + HEAD state.
+    try:
+        top_proc = subprocess.run(
+            ["git", "-C", str(root_path), "rev-parse", "--show-toplevel"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=0.4,
+            check=False,
+        )
+        if top_proc.returncode == 0 and top_proc.stdout.strip():
+            top = pathlib.Path(top_proc.stdout.strip())
+            head_proc = subprocess.run(
+                ["git", "-C", str(top), "rev-parse", "HEAD"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.3,
+                check=False,
+            )
+            st_proc = subprocess.run(
+                ["git", "-C", str(top), "status", "--porcelain=v1", "-uall"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+            if st_proc.returncode == 0:
+                rows = [f"HEAD:{(head_proc.stdout or '').strip()}"]
+                for line in st_proc.stdout.splitlines()[:200]:
+                    if len(line) < 4:
+                        continue
+                    rel = line[3:].split(" -> ")[-1].strip().strip('"')
+                    fp = top / rel
+                    try:
+                        st = fp.stat()
+                        rows.append(f"{line[:2]}:{rel}:{st.st_size}:{st.st_mtime_ns}")
+                    except OSError:
+                        rows.append(f"{line[:2]}:{rel}:missing")
+                return hashlib.sha256("\n".join(rows).encode("utf-8", errors="replace")).hexdigest()[:24]
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    # Fallback for non-git directory (bounded walk).
+    skip_dirs = {".git", "node_modules", "target", ".next", "dist", "__pycache__"}
+    rows: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root_path):
+            rel_dir = pathlib.Path(dirpath).relative_to(root_path)
+            if len(rel_dir.parts) >= 3:
+                dirnames[:] = []
+            else:
+                dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+            for fname in sorted(filenames):
+                fp = pathlib.Path(dirpath) / fname
+                try:
+                    st = fp.stat()
+                    rows.append(f"{fp.relative_to(root_path)}:{st.st_size}:{st.st_mtime_ns}")
+                except OSError:
+                    pass
+                if len(rows) >= 200:
+                    break
+            if len(rows) >= 200:
+                break
+    except OSError:
+        return ""
+    if not rows:
+        return "empty"
+    return hashlib.sha256("\n".join(rows).encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
 def find_boss_for_pane(ledger: dict[str, Any], pane_id: str) -> str | None:
@@ -217,14 +592,118 @@ def find_boss_for_pane(ledger: dict[str, Any], pane_id: str) -> str | None:
     return None
 
 
+def boss_scoped_subordinates(ledger: dict[str, Any], boss_pane_id: str) -> list[str]:
+    """Return every worker or steered pane owned/directed by `boss_pane_id` in the ledger."""
+    subs: list[str] = []
+    for wid, rec in (ledger.get("owned_workers") or {}).items():
+        if isinstance(rec, dict) and rec.get("parent") == boss_pane_id and wid != boss_pane_id:
+            if wid not in subs:
+                subs.append(wid)
+    for info in (ledger.get("boss_by_tab") or {}).values():
+        if isinstance(info, dict) and info.get("pane_id") == boss_pane_id:
+            for sid in info.get("steered_panes") or []:
+                if isinstance(sid, str) and sid and sid != boss_pane_id and sid not in subs:
+                    subs.append(sid)
+    for gid, greq in (ledger.get("goals") or {}).items():
+        if isinstance(greq, dict) and greq.get("set_by") == boss_pane_id and gid != boss_pane_id:
+            if gid not in subs:
+                subs.append(gid)
+    return subs
+
+
+def _boss_tabs(ledger: dict[str, Any], boss_pane_id: str) -> set[str]:
+    return {
+        tid
+        for tid, info in (ledger.get("boss_by_tab") or {}).items()
+        if isinstance(info, dict) and info.get("pane_id") == boss_pane_id
+    }
+
+
+def inspect_boss_subordinates_state(
+    ledger: dict[str, Any],
+    boss_pane_id: str,
+) -> tuple[list[str], list[str], list[str]]:
+    """Return (working_open_ids, blocked_ids, dead_open_ids) for a boss pane.
+
+    Only queries the live server when `boss_pane_id` is a recorded boss or has
+    subordinates recorded in `ledger.json`.
+    """
+    subs = boss_scoped_subordinates(ledger, boss_pane_id)
+    btabs = _boss_tabs(ledger, boss_pane_id)
+    if not subs and not btabs:
+        return [], [], []
+    panes, agents = get_live_catalog()
+    if not panes and not agents:
+        # Cannot reach server: do not misclassify live workers as dead.
+        return [], [], []
+
+    # Include live split siblings in tabs where `boss_pane_id` is boss.
+    for pid, rec in list(agents.items()) + list(panes.items()):
+        if pid == boss_pane_id or pid in subs:
+            continue
+        if isinstance(rec, dict) and rec.get("tab_id") in btabs:
+            subs.append(pid)
+
+    goals = ledger.get("goals") or {}
+    now = time.time()
+    working_open: list[str] = []
+    blocked: list[str] = []
+    dead_open: list[str] = []
+    for sid in subs:
+        g_rec = goals.get(sid) if isinstance(goals.get(sid), dict) else {}
+        g_state = str(g_rec.get("state") or "").lower()
+        is_pane_live = sid in panes or sid in agents
+        a_rec = agents.get(sid)
+        a_status = str((a_rec or {}).get("agent_status") or "").lower()
+        created_at = int(g_rec.get("created_at") or 0)
+        agent_vanished = (
+            is_pane_live
+            and a_rec is None
+            and g_state == "open"
+            and created_at > 0
+            and (now - created_at) >= 15
+        )
+
+        if not is_pane_live or a_status == "exited" or agent_vanished:
+            if g_state == "open":
+                dead_open.append(sid)
+            continue
+        if a_status == "blocked" and g_state not in ("needs_user", "paused"):
+            blocked.append(sid)
+            continue
+        if g_state == "open" and a_status == "working":
+            working_open.append(sid)
+    return working_open, blocked, dead_open
+
+
 def evaluate_stop(harness: str, pane_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Core stop decision logic (purely driven by private ledger.json)."""
-    # Fast path: if ledger.json doesn't exist, zero work and immediate allow-stop.
+    """Core stop decision logic (driven by private ledger.json + real progress)."""
     if not ledger_path().is_file():
         return {"action": "allow"}
 
     term_reason = str(payload.get("terminationReason") or "").strip().upper()
-    fingerprint = compute_progress_fingerprint(payload)
+    cwd = payload.get("cwd")
+    if not cwd and isinstance(payload.get("workspacePaths"), list) and payload["workspacePaths"]:
+        cwd = payload["workspacePaths"][0]
+
+    # Pre-read current ledger snapshot to check whether we even need to inspect
+    # transcript / workspace / subordinates.
+    pre_ledger = load_ledger_unlocked()
+    pre_goal = (pre_ledger.get("goals") or {}).get(pane_id)
+    pre_state = str(pre_goal.get("state") or "").lower() if isinstance(pre_goal, dict) else ""
+
+    if pre_state == "open":
+        prev_offset = int(pre_goal.get("last_transcript_offset") or 0)
+        goal_created_at = int(pre_goal.get("created_at") or 0)
+        made_tool_progress, new_offset, has_pending_bg = inspect_transcript(
+            payload, prev_offset, goal_created_at=goal_created_at
+        )
+        new_ws_hash = compute_workspace_file_hash(cwd)
+        working_subs, blocked_subs, dead_subs = inspect_boss_subordinates_state(pre_ledger, pane_id)
+    else:
+        made_tool_progress, new_offset, has_pending_bg = False, 0, False
+        new_ws_hash = ""
+        working_subs, blocked_subs, dead_subs = [], [], []
 
     def _mutate(ledger: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         goals = ledger.setdefault("goals", {})
@@ -236,13 +715,11 @@ def evaluate_stop(harness: str, pane_id: str, payload: dict[str, Any]) -> dict[s
         boss_pane = find_boss_for_pane(ledger, pane_id)
         now = int(time.time())
 
-        # If goal is not open (done, needs_user, paused): allow stop, and wake boss
-        # once if this is a worker with done/needs_user not yet reported.
         if state != "open":
             notify_boss = None
             if (
                 boss_pane
-                and state in ("done", "needs_user")
+                and state in ("done", "needs_user", "paused")
                 and entry.get("notified_boss_state") != state
             ):
                 entry["notified_boss_state"] = state
@@ -251,7 +728,7 @@ def evaluate_stop(harness: str, pane_id: str, payload: dict[str, Any]) -> dict[s
                 return {"action": "allow", "notify_boss": notify_boss}, True
             return {"action": "allow"}, False
 
-        # Antigravity natively signals USER_CANCELED / fatal termination reasons.
+        # Antigravity natively signals USER_CANCELED / terminal stops.
         if harness == "agy" and term_reason == "USER_CANCELED":
             entry["state"] = "paused"
             entry["reason"] = "paused by user"
@@ -277,25 +754,71 @@ def evaluate_stop(harness: str, pane_id: str, payload: dict[str, Any]) -> dict[s
                 entry["notified_boss_state"] = "paused"
             return {"action": "allow", "sync_token": "paused", "notify_boss": notify_boss}, True
 
+        # Update transcript offset & workspace snapshot regardless of wait/continue decision.
+        prev_ws_hash = str(entry.get("last_workspace_hash") or "")
+        file_changed = bool(prev_ws_hash and new_ws_hash and new_ws_hash != prev_ws_hash)
+        entry["last_transcript_offset"] = new_offset
+        if new_ws_hash:
+            entry["last_workspace_hash"] = new_ws_hash
+        entry["updated_at"] = now
+
+        # Item 2: If a subordinate is blocked right now, immediately remind the boss
+        # to handle the blocker instead of sleeping or burning no-progress count.
+        if blocked_subs:
+            entry["no_progress_streak"] = 0
+            cont = int(entry.get("continuations") or 0) + 1
+            entry["continuations"] = cont
+            joined = ", ".join(blocked_subs)
+            return {
+                "action": "continue",
+                "reason": (
+                    f"Scoped worker/steered pane(s) blocked on a prompt: {joined}. "
+                    f"Call `read_blocker(pane_id)` then `respond_to_blocker` (approve_once/deny/answer) "
+                    f"if safe, or `escalate_to_user` if reserved."
+                ),
+            }, True
+
+        # Item 2: If any open worker died/closed, clean it up and wake/continue boss
+        # so the boss never waits forever.
+        if dead_subs:
+            for dpid in dead_subs:
+                ledger.get("owned_workers", {}).pop(dpid, None)
+                dg = goals.get(dpid)
+                if isinstance(dg, dict) and dg.get("state") == "open":
+                    dg["state"] = "paused"
+                    dg["reason"] = "worker pane closed or exited"
+                    dg["updated_at"] = now
+            entry["no_progress_streak"] = 0
+            cont = int(entry.get("continuations") or 0) + 1
+            entry["continuations"] = cont
+            joined = ", ".join(dead_subs)
+            return {
+                "action": "continue",
+                "reason": (
+                    f"Worker pane(s) exited or closed while their goal was open: {joined}. "
+                    f"Check remaining work and decide whether to respawn, finish yourself, or close the goal."
+                ),
+            }, True
+
+        # Item 2: If boss has live workers/steered panes actively working on open goals,
+        # OR if this session is waiting on its own background task/subagent, let it stop
+        # quietly and keep its goal open without burning continuation counters!
+        if working_subs or has_pending_bg:
+            return {"action": "allow", "waiting_quietly": True}, True
+
+        # Item 1: Real progress check (substantive tool calls since last stop OR file changes).
         continuations = int(entry.get("continuations") or 0)
         max_continuations = max(1, int(entry.get("max_continuations") or DEFAULT_MAX_CONTINUATIONS))
         no_progress = int(entry.get("no_progress_streak") or 0)
         max_no_progress = max(1, int(entry.get("max_no_progress") or DEFAULT_MAX_NO_PROGRESS))
-        last_hash = str(entry.get("last_progress_hash") or "")
 
-        # Progress check: if fingerprint matches previous continuation (or is empty
-        # on repeated continuations), count toward no-progress streak.
-        if continuations > 0 and (not fingerprint or fingerprint == last_hash):
-            no_progress += 1
-        elif not fingerprint and last_hash == "":
-            # First stop with no observable progress signal counts as 1st stall.
-            no_progress += 1
-        else:
+        made_real_progress = made_tool_progress or file_changed
+        if made_real_progress:
             no_progress = 0
-            entry["last_progress_hash"] = fingerprint
+        else:
+            no_progress += 1
 
         entry["no_progress_streak"] = no_progress
-        entry["updated_at"] = now
 
         if no_progress >= max_no_progress:
             entry["state"] = "paused"
@@ -368,9 +891,7 @@ def format_hook_output(harness: str, decision: dict[str, Any]) -> dict[str, Any]
         return {}
     reason = str(decision.get("reason") or "Continue working until the open goal is complete.")
     if harness == "agy":
-        # Antigravity strict protojson Stop contract
         return {"decision": "continue", "reason": reason}
-    # Claude Code & Codex Stop contract
     return {"decision": "block", "reason": reason}
 
 
@@ -396,7 +917,6 @@ def main(argv: list[str] | None = None) -> int:
         decision = evaluate_stop(harness, pane_id, payload)
         return emit_json(format_hook_output(harness, decision))
     except Exception:
-        # Always fail open so a broken hook never traps an agent.
         return emit_json({})
 
 

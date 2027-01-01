@@ -31,7 +31,7 @@ use crate::protocol::{
 use super::state::ClientShellState;
 
 const LEDGER_POLL_INTERVAL: Duration = Duration::from_millis(400);
-const DEFAULT_MAX_CONTINUATIONS: u32 = 12;
+const DEFAULT_MAX_CONTINUATIONS: u32 = 40;
 const DEFAULT_MAX_NO_PROGRESS: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +99,10 @@ struct GoalEntry {
     max_no_progress: u32,
     #[serde(default)]
     last_progress_hash: String,
+    #[serde(default)]
+    last_transcript_offset: u64,
+    #[serde(default)]
+    last_workspace_hash: String,
     #[serde(default)]
     notified_boss_state: String,
 }
@@ -890,8 +894,9 @@ impl ClientShellState {
 
             // Progressive narrow-pane fit:
             // 1. " <role> · <state> "
-            // 2. " <role> "
-            // 3. " <glyph> "
+            // 2. " <glyph> · <state> " (keeps urgent state like `needs you` visible on narrow splits)
+            // 3. " <role> "
+            // 4. " <glyph> "
             let chosen = pick_tag_layout(role_text, compact_text, state_parts, usable);
             let Some((lead_text, sep_and_state, total_width)) = chosen else {
                 continue;
@@ -966,22 +971,35 @@ fn pick_tag_layout<'a>(
     usable: u16,
 ) -> Option<ChosenTag<'a>> {
     let role_w = str_display_width(role_text);
+    let compact_w = str_display_width(compact_text);
     if let Some((st_text, st_fg, st_mod)) = state {
+        let st_w = str_display_width(st_text);
         let full_w = 2u16
             .saturating_add(role_w)
             .saturating_add(3)
-            .saturating_add(str_display_width(st_text));
+            .saturating_add(st_w);
         if full_w <= usable {
             return Some((role_text, Some((st_text, st_fg, st_mod)), full_w));
+        }
+        let compact_state_w = 2u16
+            .saturating_add(compact_w)
+            .saturating_add(3)
+            .saturating_add(st_w);
+        if compact_state_w <= usable {
+            return Some((
+                compact_text,
+                Some((st_text, st_fg, st_mod)),
+                compact_state_w,
+            ));
         }
     }
     let base_w = 2u16.saturating_add(role_w);
     if base_w <= usable {
         return Some((role_text, None, base_w));
     }
-    let compact_w = 2u16.saturating_add(str_display_width(compact_text));
-    if compact_w <= usable {
-        return Some((compact_text, None, compact_w));
+    let glyph_only_w = 2u16.saturating_add(compact_w);
+    if glyph_only_w <= usable {
+        return Some((compact_text, None, glyph_only_w));
     }
     None
 }
@@ -1318,6 +1336,8 @@ mod tests {
                 GoalEntry {
                     goal: "finish job".into(),
                     state: "open".into(),
+                    last_transcript_offset: 4096,
+                    last_workspace_hash: "abc123".into(),
                     ..Default::default()
                 },
             );
@@ -1333,6 +1353,8 @@ mod tests {
         assert!(!shell.boss_ledger.has_open_goal("w1:p1"));
         let persisted = read_ledger_file(&dir.join("ledger.json")).unwrap();
         assert_eq!(persisted.goals["w1:p1"].state, "paused");
+        assert_eq!(persisted.goals["w1:p1"].last_transcript_offset, 4096);
+        assert_eq!(persisted.goals["w1:p1"].last_workspace_hash, "abc123");
         // Verify Esc was STILL forwarded to the pane!
         assert!(
             !outcome.actions.is_empty(),

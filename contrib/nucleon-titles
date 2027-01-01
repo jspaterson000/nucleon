@@ -1367,22 +1367,28 @@ def sync_once(
         last_sent.pop(stale_id, None)
         seen_retitle.pop(stale_id, None)
         sticky_titles.pop(stale_id, None)
-    _wake_idle_bosses(agents)
+    agent_panes = [p for p in panes if p.get("agent")]
+    all_pane_ids = {p["pane_id"] for p in panes if isinstance(p.get("pane_id"), str)}
+    _wake_idle_bosses(agent_panes, live_pane_ids=all_pane_ids)
     return True
 
 
 _BOSS_WAKE_SEEN: dict[str, tuple[int, str]] = {}
+_BOSS_WOKEN_EVENTS: set[tuple[str, int, str]] = set()
 _BOSS_LEDGER_CACHE: tuple[tuple[int, int] | None, dict[str, Any]] = (None, {})
 
 
-def _load_boss_ledger_cached() -> dict[str, Any]:
-    global _BOSS_LEDGER_CACHE
-    root = Path(
+def _orch_root() -> Path:
+    return Path(
         os.environ.get("NUCLEON_ORCH_DIR")
         or os.environ.get("NUCLEONIC_ORCH_DIR")
         or Path.home() / ".local" / "state" / "nucleon" / "orch"
     )
-    path = root / "ledger.json"
+
+
+def _load_boss_ledger_cached() -> dict[str, Any]:
+    global _BOSS_LEDGER_CACHE
+    path = _orch_root() / "ledger.json"
     stamp = _stamp(path)
     if stamp is None:
         _BOSS_LEDGER_CACHE = (None, {})
@@ -1399,6 +1405,67 @@ def _load_boss_ledger_cached() -> dict[str, Any]:
     return {}
 
 
+def _update_boss_ledger(mutator) -> Any:
+    import fcntl
+
+    root = _orch_root()
+    path = root / "ledger.json"
+    if not path.is_file():
+        return None
+    lock_p = root / "ledger.lock"
+    fd = os.open(str(lock_p), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        res, changed = mutator(data)
+        if changed:
+            tmp = path.with_suffix(f".tmp.{os.getpid()}")
+            wfd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(wfd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            os.replace(tmp, path)
+            global _BOSS_LEDGER_CACHE
+            _BOSS_LEDGER_CACHE = (_stamp(path), data)
+        return res
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _list_live_pane_ids() -> set[str] | None:
+    try:
+        proc = subprocess.run(
+            [nucleon_bin(), "pane", "list"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    panes = (data.get("result") or {}).get("panes")
+    if not isinstance(panes, list):
+        return None
+    return {
+        p["pane_id"]
+        for p in panes
+        if isinstance(p, dict) and isinstance(p.get("pane_id"), str)
+    }
+
+
 def _is_restricted_agent(rec: dict[str, Any]) -> bool:
     agent = str(rec.get("agent") or "").strip().lower()
     toks = rec.get("tokens") if isinstance(rec.get("tokens"), dict) else {}
@@ -1410,84 +1477,235 @@ def _is_restricted_agent(rec: dict[str, Any]) -> bool:
     return False
 
 
-def _wake_idle_bosses(agents: list[dict[str, Any]]) -> None:
-    """Wake an idle boss pane once when a scoped worker/steered pane blocks or finishes."""
+def _send_boss_wake(boss_id: str, nudge: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [nucleon_bin(), "agent", "prompt", boss_id, nudge],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _wake_idle_bosses(agents: list[dict[str, Any]], live_pane_ids: set[str] | None = None) -> list[tuple[str, str]]:
+    """Wake an idle boss pane once when a scoped worker/steered pane blocks,
+    finishes, pauses/needs_user, or dies/closes.
+
+    This background watcher is what wakes a boss when a worker blocks on a
+    permission prompt (because the worker's Stop hook does not fire while a
+    permission prompt is open) or when a worker pane dies/closes unexpectedly.
+    """
     ledger = _load_boss_ledger_cached()
     if not ledger:
-        return
+        return []
     boss_by_tab = ledger.get("boss_by_tab") if isinstance(ledger.get("boss_by_tab"), dict) else {}
     owned_workers = ledger.get("owned_workers") if isinstance(ledger.get("owned_workers"), dict) else {}
     goals = ledger.get("goals") if isinstance(ledger.get("goals"), dict) else {}
     if not boss_by_tab and not owned_workers:
-        return
+        return []
 
     by_id = {
         a["pane_id"]: a
         for a in agents
         if isinstance(a, dict) and isinstance(a.get("pane_id"), str)
     }
-    live_ids = set(by_id)
-    for stale in set(_BOSS_WAKE_SEEN) - live_ids:
+    if live_pane_ids is None:
+        live_pane_ids = _list_live_pane_ids()
+    live_all = set(by_id) | (live_pane_ids or set())
+
+    def boss_for_pane(pid: str, rec: dict[str, Any] | None = None) -> str:
+        wrec = owned_workers.get(pid)
+        if isinstance(wrec, dict) and isinstance(wrec.get("parent"), str):
+            return wrec["parent"]
+        tid = str((rec or {}).get("tab_id") or "")
+        if tid:
+            bentry = boss_by_tab.get(tid)
+            if isinstance(bentry, dict):
+                cand = str(bentry.get("pane_id") or "")
+                if cand and cand != pid:
+                    return cand
+        for bentry in boss_by_tab.values():
+            if isinstance(bentry, dict) and pid in (bentry.get("steered_panes") or []):
+                cand = str(bentry.get("pane_id") or "")
+                if cand and cand != pid:
+                    return cand
+        g_rec = goals.get(pid)
+        if isinstance(g_rec, dict) and isinstance(g_rec.get("set_by"), str):
+            cand = g_rec["set_by"]
+            if cand and cand != pid and any(
+                isinstance(b, dict) and b.get("pane_id") == cand for b in boss_by_tab.values()
+            ):
+                return cand
+        return ""
+
+    woken: list[tuple[str, str]] = []
+
+    # 1. Detect dead / closed / exited workers or steered panes so a boss never waits forever.
+    if live_pane_ids is not None:
+        tracked_subs: set[str] = set(owned_workers.keys())
+        for bentry in boss_by_tab.values():
+            if isinstance(bentry, dict):
+                for sid in bentry.get("steered_panes") or []:
+                    if isinstance(sid, str) and sid:
+                        tracked_subs.add(sid)
+        for gid, greq in goals.items():
+            if isinstance(greq, dict) and greq.get("state") == "open":
+                if boss_for_pane(gid):
+                    tracked_subs.add(gid)
+
+        now_ts = time.time()
+        for sid in sorted(tracked_subs):
+            a_rec = by_id.get(sid)
+            exited = a_rec is not None and str(a_rec.get("agent_status") or "").lower() == "exited"
+            gone = sid not in live_all
+            g_rec = goals.get(sid) if isinstance(goals.get(sid), dict) else {}
+            g_state = str(g_rec.get("state") or "").lower()
+            w_rec = owned_workers.get(sid) if isinstance(owned_workers.get(sid), dict) else {}
+            created_at = int(g_rec.get("created_at") or w_rec.get("created_at") or 0)
+            vanished = (
+                a_rec is None
+                and not gone
+                and (sid in _BOSS_WAKE_SEEN or (g_state == "open" and created_at > 0 and (now_ts - created_at) >= 15))
+            )
+            if not (gone or exited or vanished):
+                continue
+
+            # If worker finished normally (`done`), silently clean up stale tracking without false alarm.
+            if g_state == "done":
+                def _prune_done(data: dict[str, Any], dead_id: str = sid):
+                    changed = False
+                    if dead_id in (data.get("owned_workers") or {}):
+                        del data["owned_workers"][dead_id]
+                        changed = True
+                    for binfo in (data.get("boss_by_tab") or {}).values():
+                        if isinstance(binfo, dict) and dead_id in (binfo.get("steered_panes") or []):
+                            binfo["steered_panes"] = [p for p in binfo["steered_panes"] if p != dead_id]
+                            changed = True
+                    return None, changed
+
+                _update_boss_ledger(_prune_done)
+                continue
+
+            boss_id = boss_for_pane(sid, a_rec)
+            if not boss_id or boss_id not in by_id or _is_restricted_agent(by_id[boss_id]):
+                continue
+            if str(by_id[boss_id].get("agent_status") or "").lower() not in ("idle", "done"):
+                continue
+            event_key = (sid, -1, "closed")
+            if event_key in _BOSS_WOKEN_EVENTS:
+                continue
+            if g_state in ("paused", "needs_user") and g_rec.get("notified_boss_state") == g_state:
+                continue
+
+            # Clean up dead worker & pause open goal in ledger, then wake idle boss.
+            def _mark_dead(data: dict[str, Any], dead_id: str = sid):
+                changed = False
+                if dead_id in (data.get("owned_workers") or {}):
+                    del data["owned_workers"][dead_id]
+                    changed = True
+                for binfo in (data.get("boss_by_tab") or {}).values():
+                    if isinstance(binfo, dict) and dead_id in (binfo.get("steered_panes") or []):
+                        binfo["steered_panes"] = [p for p in binfo["steered_panes"] if p != dead_id]
+                        changed = True
+                dg = (data.get("goals") or {}).get(dead_id)
+                if isinstance(dg, dict) and dg.get("state") == "open":
+                    dg["state"] = "paused"
+                    dg["reason"] = "worker pane closed or exited"
+                    dg["notified_boss_state"] = "paused"
+                    dg["updated_at"] = int(time.time())
+                    changed = True
+                return None, changed
+
+            _update_boss_ledger(_mark_dead)
+            nudge = (
+                f"[Nucleon worker {sid} · closed] Worker pane exited or closed before completing its goal. "
+                f"Check remaining work and decide whether to respawn, finish yourself, or close the goal."
+            )
+            if _send_boss_wake(boss_id, nudge):
+                _BOSS_WOKEN_EVENTS.add(event_key)
+                woken.append((boss_id, nudge))
+
+    for stale in set(_BOSS_WAKE_SEEN) - set(by_id):
         _BOSS_WAKE_SEEN.pop(stale, None)
 
+    # 2. Live subordinates: wake idle boss on blocked prompt, finished turn, or goal state change.
     for pid, rec in by_id.items():
         status = str(rec.get("agent_status") or "").lower()
         seq = int(rec.get("state_change_seq") or 0)
         prev = _BOSS_WAKE_SEEN.get(pid)
         _BOSS_WAKE_SEEN[pid] = (seq, status)
-        # Seed initial state on first observation so daemon startup never fires stale wakes.
-        if prev is None or (prev[0] == seq and prev[1] == status):
-            continue
-        prev_status = prev[1]
+        prev_status = prev[1] if prev is not None else ""
 
-        # Determine authoritative live boss for this pane
-        boss_id = ""
-        wrec = owned_workers.get(pid)
-        if isinstance(wrec, dict) and isinstance(wrec.get("parent"), str):
-            boss_id = wrec["parent"]
-        else:
-            tid = str(rec.get("tab_id") or "")
-            bentry = boss_by_tab.get(tid) if tid else None
-            if isinstance(bentry, dict):
-                cand = str(bentry.get("pane_id") or "")
-                if cand and cand != pid and pid in (bentry.get("steered_panes") or []):
-                    boss_id = cand
+        boss_id = boss_for_pane(pid, rec)
         if not boss_id or boss_id == pid or boss_id not in by_id:
             continue
         boss_rec = by_id[boss_id]
         if _is_restricted_agent(boss_rec):
             continue
-        if str(boss_rec.get("agent_status") or "").lower() != "idle":
+        if str(boss_rec.get("agent_status") or "").lower() not in ("idle", "done"):
             continue
 
         g_rec = goals.get(pid) if isinstance(goals.get(pid), dict) else {}
         g_state = str(g_rec.get("state") or "").lower()
-        if g_state == "paused":
+
+        # Clear prior blocked dedupe key once the pane leaves `blocked` so a later
+        # second permission prompt wakes the boss again cleanly.
+        if status != "blocked":
+            _BOSS_WOKEN_EVENTS.difference_update(
+                {k for k in _BOSS_WOKEN_EVENTS if k[0] == pid and k[2] == "blocked"}
+            )
+
+        # Blocked worker/sibling MUST wake idle/done boss even on first observation (once per block).
+        if status == "blocked" and g_state not in ("needs_user", "paused"):
+            ev_key = (pid, seq, "blocked")
+            if ev_key not in _BOSS_WOKEN_EVENTS:
+                nudge = (
+                    f"[Nucleon worker {pid} · blocked] Waiting on a prompt. "
+                    f"Call read_blocker('{pid}') to inspect and approve_once/deny/answer if safe, "
+                    f"or escalate_to_user if reserved."
+                )
+                if _send_boss_wake(boss_id, nudge):
+                    _BOSS_WOKEN_EVENTS.add(ev_key)
+                    woken.append((boss_id, nudge))
             continue
 
-        nudge = ""
-        if status == "blocked" and g_state != "needs_user":
-            nudge = (
-                f"[Nucleon worker {pid} · blocked] Waiting on a prompt. "
-                f"Call read_blocker('{pid}') to inspect and approve_once/deny/answer if safe, "
-                f"or escalate_to_user if reserved."
-            )
-        elif prev_status == "working" and status in ("idle", "done") and g_state in ("", "done"):
-            nudge = (
-                f"[Nucleon worker {pid} · finished] Worker returned to idle. "
-                f"Call read_pane('{pid}') to inspect its result."
-            )
-        if nudge:
-            try:
-                subprocess.run(
-                    [nucleon_bin(), "agent", "prompt", boss_id, nudge],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3.0,
-                    check=False,
+        # Goal paused / needs_user / done not yet reported to boss wakes idle boss once.
+        if g_state in ("done", "needs_user", "paused") and g_rec.get("notified_boss_state") != g_state:
+            ev_key = (pid, int(g_rec.get("updated_at") or seq), f"goal:{g_state}")
+            if ev_key not in _BOSS_WOKEN_EVENTS:
+                detail = " ".join(str(g_rec.get("reason") or g_rec.get("goal") or g_state).split())[:200]
+                nudge = f"[Nucleon worker {pid} · {g_state}] {detail}"
+                if _send_boss_wake(boss_id, nudge):
+                    _BOSS_WOKEN_EVENTS.add(ev_key)
+
+                    def _mark_notified(data: dict[str, Any], target_id: str = pid, st: str = g_state):
+                        g = (data.get("goals") or {}).get(target_id)
+                        if isinstance(g, dict) and g.get("notified_boss_state") != st:
+                            g["notified_boss_state"] = st
+                            return None, True
+                        return None, False
+
+                    _update_boss_ledger(_mark_notified)
+                    woken.append((boss_id, nudge))
+            continue
+
+        # Standard working -> idle transition on a worker/steered pane without an open goal.
+        if prev is not None and prev_status == "working" and status in ("idle", "done") and g_state == "":
+            ev_key = (pid, seq, "finished")
+            if ev_key not in _BOSS_WOKEN_EVENTS:
+                nudge = (
+                    f"[Nucleon worker {pid} · finished] Worker returned to idle. "
+                    f"Call read_pane('{pid}') to inspect its result."
                 )
-            except (OSError, subprocess.SubprocessError):
-                pass
+                if _send_boss_wake(boss_id, nudge):
+                    _BOSS_WOKEN_EVENTS.add(ev_key)
+                    woken.append((boss_id, nudge))
+
+    return woken
 
 
 def _stamp(path: Path) -> tuple[int, int] | None:
@@ -1530,6 +1748,18 @@ def ensure_running() -> int:
 def main(argv: list[str]) -> int:
     if "--ensure" in argv:
         return ensure_running()
+    if "--wake-bosses-once" in argv or "--watch-bosses" in argv:
+        once_wake = "--wake-bosses-once" in argv
+        while True:
+            snapshot = fetch_snapshot()
+            if snapshot:
+                panes = extract_panes(snapshot)
+                agent_panes = [p for p in panes if p.get("agent")]
+                all_pane_ids = {p["pane_id"] for p in panes if isinstance(p.get("pane_id"), str)}
+                _wake_idle_bosses(agent_panes, live_pane_ids=all_pane_ids)
+            if once_wake:
+                return 0
+            time.sleep(POLL_SECONDS)
     once = "--once" in argv
     lock = None if once else acquire_lock()
     if not once and lock is None:

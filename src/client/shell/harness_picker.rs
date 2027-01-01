@@ -317,7 +317,7 @@ impl ClientShellState {
             tokens.insert("orch_task".to_owned(), None);
             tokens.insert("orch_state".to_owned(), None);
         }
-        self.push_method_for_endpoint(
+        self.push_optional_metadata_method(
             endpoint_id,
             crate::api::schema::Method::PaneReportMetadata(
                 crate::api::schema::PaneReportMetadataParams {
@@ -340,6 +340,27 @@ impl ClientShellState {
         );
     }
 
+    /// Best-effort display-only token sync: skips silently when the endpoint
+    /// does not advertise `pane.report_metadata` so generation-1 clients never
+    /// pop up an "Action unavailable" banner on Esc or sidebar Boss Mode actions.
+    fn push_optional_metadata_method(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        method: crate::api::schema::Method,
+        outcome: &mut ClientShellInput,
+    ) {
+        let supported = self
+            .endpoints
+            .iter()
+            .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
+            .and_then(|endpoint| endpoint.methods.as_ref())
+            .is_none_or(|methods| methods.contains(crate::api::api_method_name(&method)));
+        if !supported {
+            return;
+        }
+        self.push_method_for_endpoint(endpoint_id, method, outcome);
+    }
+
     pub(super) fn sync_goal_state_token(
         &mut self,
         endpoint_id: &ClientEndpointId,
@@ -349,7 +370,7 @@ impl ClientShellState {
     ) {
         let mut tokens = HashMap::new();
         tokens.insert("orch_state".to_owned(), Some(state.to_owned()));
-        self.push_method_for_endpoint(
+        self.push_optional_metadata_method(
             endpoint_id,
             crate::api::schema::Method::PaneReportMetadata(
                 crate::api::schema::PaneReportMetadataParams {
@@ -535,7 +556,9 @@ impl ClientShellState {
                                 .insert("orch_role".to_owned(), Some("steered".to_owned()));
                             steered_tokens
                                 .insert("orch_parent".to_owned(), Some(new_pane_id.clone()));
-                            self.push_endpoint_method(
+                            let active_ep = self.active_endpoint_id.clone();
+                            self.push_optional_metadata_method(
+                                &active_ep,
                                 crate::api::schema::Method::PaneReportMetadata(
                                     crate::api::schema::PaneReportMetadataParams {
                                         pane_id: launch.origin_pane_id.clone(),
@@ -627,7 +650,9 @@ impl ClientShellState {
             HarnessPairMode::Independent => {}
         }
         if !tokens.is_empty() {
-            self.push_endpoint_method(
+            let active_ep = self.active_endpoint_id.clone();
+            self.push_optional_metadata_method(
+                &active_ep,
                 crate::api::schema::Method::PaneReportMetadata(
                     crate::api::schema::PaneReportMetadataParams {
                         pane_id: new_pane_id.clone(),
