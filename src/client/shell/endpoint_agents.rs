@@ -219,11 +219,9 @@ pub(super) fn render_expanded(
     let mut rows = agent_rows(endpoints, active_endpoint_id, config, triage);
     apply_optimistic_focus(&mut rows, pending_agent_focus);
     super::agent_sidebar::assign_context_tags(&mut rows, |row| &mut row.agent);
-    super::agent_sidebar::strip_single_account_tags(
-        &mut rows,
-        show_claude_account_tags,
-        |row| &mut row.agent,
-    );
+    super::agent_sidebar::strip_single_account_tags(&mut rows, show_claude_account_tags, |row| {
+        &mut row.agent
+    });
     let summary = super::agent_sidebar::attention_summary(rows.iter().map(|r| &r.agent));
     if !super::agent_sidebar::render_agent_panel_header(
         buffer,
@@ -441,8 +439,7 @@ fn apply_optimistic_focus(
         return;
     }
     for row in rows {
-        row.agent.focused =
-            &row.endpoint_id == pending_ep && row.agent.pane_id == pending_pane;
+        row.agent.focused = &row.endpoint_id == pending_ep && row.agent.pane_id == pending_pane;
     }
 }
 

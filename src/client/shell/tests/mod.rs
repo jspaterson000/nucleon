@@ -264,5 +264,6 @@ mod popup_focus_projection;
 mod startup_overlays;
 
 mod calm_preview;
+mod desks;
 mod session_launcher;
 mod session_order;

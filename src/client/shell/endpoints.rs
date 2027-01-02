@@ -627,7 +627,15 @@ impl ClientShellState {
                 .iter()
                 .any(|agent| &agent.pane_id == pane_id)
         });
-        let active = endpoint_id == &self.active_endpoint_id;
+        let focused_on_active_desk = !self.config.agent_first_sidebar
+            || (self.triage.desks().len() <= 1
+                && self.triage.active_desk_id() == self.triage.default_desk_id())
+            || snapshot.focused_pane_id.as_deref().is_some_and(|focused| {
+                self.triage
+                    .desk_for_tab(endpoint_id, &snapshot, focused, true)
+                    == self.triage.active_desk_id()
+            });
+        let active = endpoint_id == &self.active_endpoint_id && focused_on_active_desk;
         self.triage.observe_snapshot(endpoint_id, &snapshot, active);
         let endpoint = &mut self.endpoints[index];
         endpoint.agent_recency = recency;
@@ -665,6 +673,9 @@ impl ClientShellState {
     }
 
     pub(crate) fn acknowledge_active_surface_agents(&mut self, surface: &PaneSurfaceFrame) -> bool {
+        if self.focused_pane_hidden_by_desk() {
+            return false;
+        }
         let Some(index) = self
             .endpoints
             .iter()

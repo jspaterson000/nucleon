@@ -924,39 +924,51 @@ impl ClientShellState {
     }
 
     pub(super) fn open_quick_ask_overlay(&mut self) {
-        let (cwd, label) = self
-            .snapshot
-            .as_deref()
-            .and_then(|snapshot| {
-                let pane_id = snapshot.focused_pane_id.as_deref()?;
-                let pane = snapshot.panes.iter().find(|p| p.pane_id == pane_id)?;
-                let ws_label = snapshot
-                    .workspaces
-                    .iter()
-                    .find(|w| w.workspace_id == pane.workspace_id)
-                    .map(|w| w.label.clone());
-                let effective_cwd = pane
-                    .foreground_cwd
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| pane.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-                    .map(str::to_owned);
-                Some((
-                    effective_cwd,
-                    pane.label
-                        .clone()
-                        .or(ws_label)
-                        .or_else(|| Some(pane.pane_id.clone())),
-                ))
-            })
-            .unwrap_or((None, None));
+        let (cwd, label) = if self.focused_pane_hidden_by_desk() {
+            (None, None)
+        } else {
+            self.snapshot
+                .as_deref()
+                .and_then(|snapshot| {
+                    let pane_id = snapshot.focused_pane_id.as_deref()?;
+                    let pane = snapshot.panes.iter().find(|p| p.pane_id == pane_id)?;
+                    let ws_label = snapshot
+                        .workspaces
+                        .iter()
+                        .find(|w| w.workspace_id == pane.workspace_id)
+                        .map(|w| w.label.clone());
+                    let effective_cwd = pane
+                        .foreground_cwd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| pane.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                        .map(str::to_owned);
+                    Some((
+                        effective_cwd,
+                        pane.label
+                            .clone()
+                            .or(ws_label)
+                            .or_else(|| Some(pane.pane_id.clone())),
+                    ))
+                })
+                .unwrap_or((None, None))
+        };
         self.overlay = Some(ClientShellOverlay::QuickAsk(ClientQuickAskOverlay::new(
             cwd, label,
         )));
     }
 
     pub(super) fn toggle_quick_ask_pane_context(&mut self, outcome: &mut ClientShellInput) {
+        if self.focused_pane_hidden_by_desk() {
+            if let Some(ClientShellOverlay::QuickAsk(qa)) = self.overlay.as_mut() {
+                qa.include_pane_context = false;
+                qa.error = None;
+                qa.status = Some("no active pane in this desk".into());
+            }
+            outcome.repaint = true;
+            return;
+        }
         let (want_fetch, pane_id) = {
             let Some(ClientShellOverlay::QuickAsk(qa)) = self.overlay.as_mut() else {
                 return;
@@ -1573,6 +1585,10 @@ pub(super) fn render_quick_ask_overlay(
     })
 }
 
+// The picker and Quick Ask tests set the same process-wide policy variable.
+#[cfg(test)]
+pub(super) static POLICY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1642,6 +1658,7 @@ mod tests {
 
     #[test]
     fn codex_fast_allows_restricted_while_deepseek_blocks_context() {
+        let _lock = POLICY_TEST_LOCK.lock().unwrap();
         let _guard = EnvVarGuard::set("NUCLEON_RESTRICTED_PATHS", "acme-corp");
         let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
         // Index 0 = Codex Fast (safe everywhere)
@@ -1700,6 +1717,7 @@ mod tests {
 
     #[test]
     fn unknown_cwd_fails_closed_for_deepseek_when_policy_is_active() {
+        let _lock = POLICY_TEST_LOCK.lock().unwrap();
         let _guard = EnvVarGuard::set("NUCLEON_RESTRICTED_PATHS", "acme-corp");
         let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
         let mut qa = ClientQuickAskOverlay::new(None, Some("unknown".into()));

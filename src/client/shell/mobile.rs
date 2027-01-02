@@ -1028,6 +1028,7 @@ impl ClientShellState {
                 endpoint_id,
                 workspace_id,
             }) => {
+                self.switch_desk_for_target(&endpoint_id, Some(&workspace_id), None, None);
                 if self.focus_or_activate(
                     endpoint_id,
                     ClientEndpointFocusTarget::Workspace(workspace_id),
@@ -1041,6 +1042,7 @@ impl ClientShellState {
                 endpoint_id,
                 pane_id,
             }) => {
+                self.switch_desk_for_target(&endpoint_id, None, None, Some(&pane_id));
                 if self.focus_or_activate(
                     endpoint_id,
                     ClientEndpointFocusTarget::Pane(pane_id),
@@ -1054,6 +1056,7 @@ impl ClientShellState {
                 endpoint_id,
                 tab_id,
             }) => {
+                self.switch_desk_for_target(&endpoint_id, None, Some(&tab_id), None);
                 if self.focus_or_activate(
                     endpoint_id,
                     ClientEndpointFocusTarget::Tab(tab_id),

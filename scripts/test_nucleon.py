@@ -129,6 +129,77 @@ class TitleTests(unittest.TestCase):
             again.close()
 
 
+class SessionPickerTests(unittest.TestCase):
+    def setUp(self):
+        self.launch = load("nucleon-launch")
+
+    def test_single_host_goes_straight_to_apps_and_escape_creates_nothing(self):
+        with mock.patch.object(self.launch, "run", return_value="[]") as run, \
+             mock.patch.object(self.launch, "pick", return_value=(None, False)) as pick:
+            self.launch.main()
+        pick.assert_called_once()
+        self.assertIn("Shell", pick.call_args.args[0][0])
+        run.assert_called_once_with([self.launch.H, "machine", "list", "--json"])
+
+    def test_machine_enter_opens_shell_and_tab_offers_agents(self):
+        local = {"name": "Mac", "label": "mac", "icon": "M"}
+        remote = {"name": "Linux", "label": "linux-box", "icon": "L"}
+        for key, apps in [("", False), ("tab", True)]:
+            def choose(args, **kwargs):
+                if "--help" in args:
+                    return subprocess.CompletedProcess(args, 0, stdout="--gutter=CHAR")
+                self.assertIn("--expect=tab", args)
+                row = kwargs["input"].splitlines()[1]
+                return subprocess.CompletedProcess(args, 0, stdout=f"{key}\n{row}\n")
+
+            with mock.patch.object(self.launch.shutil, "which", return_value="fzf"), \
+                 mock.patch.object(self.launch.subprocess, "run", side_effect=choose):
+                picked = self.launch.pick_machine([local, remote], local, {}, "/src")
+                self.assertEqual(picked, (remote, apps))
+
+    def test_ssh_profiles_match_target_and_respect_restricted_folders(self):
+        with mock.patch.object(self.launch, "run", return_value="/home/j/dev/private\ncodex\ndsh\n"):
+            path, apps = self.launch.remote_target({"target": "linux-box"}, "private", True)
+        with mock.patch.dict(os.environ, {"NUCLEON_RESTRICTED_PATHS": "private"}):
+            profiles = self.launch.harness_profiles(False, path, apps)
+        self.assertEqual([item[0] for item in profiles], ["shell", "codex"])
+
+    def test_machine_list_never_wakes_a_sleeping_box_on_cancel(self):
+        machines = [{"id": "remote", "label": "devbox", "enabled": False}]
+        with mock.patch.object(self.launch, "read_host_metrics", return_value=None), \
+             mock.patch.object(self.launch, "load_wakeable", return_value={"devbox": ["wake"]}), \
+             mock.patch.object(self.launch, "run", return_value=json.dumps(machines)), \
+             mock.patch.object(self.launch, "pick", return_value=(None, False)) as pick, \
+             mock.patch.object(self.launch.subprocess, "run") as run:
+            self.launch.main()
+            self.assertIn("wake on open", pick.call_args.args[0][-1])
+            run.assert_not_called()
+
+    def test_load_wakeable_does_not_let_none_entry_shadow_real_wake_command(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            (root / ".config/nucleon").mkdir(parents=True)
+            (root / ".config/herdr").mkdir(parents=True)
+            (root / ".config/nucleon/wakeable.json").write_text(json.dumps(["devbox"]))
+            (root / ".config/herdr/devbox.json").write_text(
+                json.dumps({"label": "devbox", "wake_command": ["/usr/local/bin/wake-box"]})
+            )
+            with mock.patch.object(self.launch.Path, "home", return_value=root):
+                self.assertEqual(
+                    self.launch.load_wakeable(),
+                    {"devbox": ["/usr/local/bin/wake-box"]},
+                )
+            # An explicit earlier wake_command still takes precedence over a later config.
+            (root / ".config/nucleon/wakeable.json").write_text(
+                json.dumps([{"label": "devbox", "wake_command": ["/custom/wake"]}])
+            )
+            with mock.patch.object(self.launch.Path, "home", return_value=root):
+                self.assertEqual(
+                    self.launch.load_wakeable(),
+                    {"devbox": ["/custom/wake"]},
+                )
+
+
 class LauncherTests(unittest.TestCase):
     def run_launch(self, env, settings="", legacy=False):
         with tempfile.TemporaryDirectory() as home:

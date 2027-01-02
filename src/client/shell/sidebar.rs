@@ -73,6 +73,7 @@ pub(crate) fn render_collapsed_sidebar(
     triage: &super::triage::TriageState,
     usage: &super::usage::Usage,
     hovered_pane: Option<&str>,
+    hovered_desk: Option<&str>,
     selected_workspace_id: Option<&str>,
     spinner_frame: usize,
     hits: &mut ShellHitMap,
@@ -86,6 +87,7 @@ pub(crate) fn render_collapsed_sidebar(
             triage,
             usage,
             hovered_pane,
+            hovered_desk,
             spinner_frame,
             hits,
         );
@@ -246,13 +248,33 @@ fn render_agent_first_collapsed_single(
     triage: &super::triage::TriageState,
     usage: &super::usage::Usage,
     hovered_pane: Option<&str>,
+    hovered_desk: Option<&str>,
     spinner_frame: usize,
     hits: &mut ShellHitMap,
 ) {
     use crate::api::schema::AgentStatus;
     let palette = &config.palette;
     render_sidebar_background(buffer, area, palette);
-    let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+    let outer = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+    if outer.is_empty() {
+        return;
+    }
+    let desk_area = Rect::new(outer.x, outer.y, outer.width, 1);
+    let desk_hovered = hovered_desk.is_some_and(|id| id == triage.active_desk_id());
+    super::super::desks::render_collapsed_desk_indicator(
+        buffer,
+        desk_area,
+        config,
+        triage,
+        desk_hovered,
+        hits,
+    );
+    let content = Rect::new(
+        outer.x,
+        outer.y.saturating_add(1),
+        outer.width,
+        outer.height.saturating_sub(1),
+    );
     if content.is_empty() {
         return;
     }
@@ -658,7 +680,9 @@ pub(crate) fn render_sidebar(
     }
 
     let footer_y = workspace_area.bottom().saturating_sub(1);
-    if config.mouse_capture {
+    if config.agent_first_sidebar {
+        super::super::endpoint_sidebar::render_session_footer(buffer, workspace_area, config, hits);
+    } else if config.mouse_capture {
         hits.new_workspace = Rect::new(
             workspace_area.x,
             footer_y,
@@ -728,6 +752,15 @@ pub(crate) fn render_sidebar(
         }
     }
 
+    let detail_area = super::desks::render_desk_strip_and_remainder(
+        buffer,
+        detail_area,
+        config,
+        state.triage,
+        state.hovered_desk,
+        state.hovered_new_desk,
+        hits,
+    );
     super::render_agent_panel(
         buffer,
         detail_area,

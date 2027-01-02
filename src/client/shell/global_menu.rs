@@ -6,7 +6,9 @@ pub(super) enum ClientGlobalMenuAction {
     WhatsNew,
     QuickAsk,
     SplitSteer,
-    ManageAccounts,
+    NewSession,
+    NewPane,
+    AddAccount,
 }
 
 pub(super) fn global_menu_attention(snapshot: &ClientShellSnapshot) -> bool {
@@ -25,53 +27,46 @@ pub(super) fn global_menu_item_has_badge(
 pub(super) fn global_menu_items(
     snapshot: &ClientShellSnapshot,
 ) -> Vec<(&'static str, ClientGlobalMenuAction)> {
-    global_menu_items_for_mode(snapshot, false)
+    global_menu_items_for_state(snapshot, false, true)
 }
 
-pub(super) fn global_menu_items_for_mode(
+pub(super) fn global_menu_items_for_state(
     snapshot: &ClientShellSnapshot,
     agent_first: bool,
+    pane_visible: bool,
 ) -> Vec<(&'static str, ClientGlobalMenuAction)> {
+    use crate::input::KeybindAction as Key;
+    use ClientGlobalMenuAction::*;
     let mut items = Vec::new();
     if agent_first {
-        items.extend([
-            ("✦ quick ask (⌥Q)", ClientGlobalMenuAction::QuickAsk),
-            ("⇄ split & steer (⌥⇧S)", ClientGlobalMenuAction::SplitSteer),
-            ("◉ manage accounts", ClientGlobalMenuAction::ManageAccounts),
-            (
-                "? cheatsheet & commands",
-                ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Help),
-            ),
-        ]);
+        items.push(("New session…", NewSession));
+        if pane_visible {
+            items.push(("New pane…", NewPane));
+        }
+        items.push(("Quick ask…", QuickAsk));
+        if pane_visible {
+            items.push(("Split & steer…", SplitSteer));
+        }
+        items.push(("Add usage account…", AddAccount));
     }
+    let label = |classic, nucleon| if agent_first { nucleon } else { classic };
     items.extend([
+        (label("settings", "Settings"), Binding(Key::Settings)),
+        (label("keybinds", "Help & shortcuts"), Binding(Key::Help)),
         (
-            "settings",
-            ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Settings),
-        ),
-        (
-            "keybinds",
-            ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Help),
-        ),
-        (
-            "reload config",
-            ClientGlobalMenuAction::Binding(crate::input::KeybindAction::ReloadConfig),
+            label("reload config", "Reload config"),
+            Binding(Key::ReloadConfig),
         ),
     ]);
     if snapshot.update_available.is_some() || snapshot.latest_release_notes_available {
-        items.push((
-            if snapshot.update_available.is_some() {
-                "update ready"
-            } else {
-                "what's new"
-            },
-            ClientGlobalMenuAction::WhatsNew,
-        ));
+        let title = if snapshot.update_available.is_some() {
+            label("update ready", "Update ready")
+        } else {
+            label("what's new", "What’s new")
+        };
+        items.push((title, WhatsNew));
     }
-    items.push((
-        "detach",
-        ClientGlobalMenuAction::Binding(crate::input::KeybindAction::Detach),
-    ));
+    items.push((label("detach", "Detach"), Binding(Key::Detach)));
     items
 }
 
@@ -88,10 +83,11 @@ impl ClientShellState {
 
     pub(super) fn move_global_menu_selection(&mut self, delta: isize) {
         let agent_first = self.config.agent_first_sidebar;
+        let pane_visible = !self.focused_pane_hidden_by_desk();
         let item_count = self
             .snapshot
             .as_deref()
-            .map(|s| global_menu_items_for_mode(s, agent_first))
+            .map(|s| global_menu_items_for_state(s, agent_first, pane_visible))
             .map_or(0, |items| items.len());
         let Some(ClientShellOverlay::GlobalMenu(menu)) = self.overlay.as_mut() else {
             return;
@@ -106,8 +102,9 @@ impl ClientShellState {
         outcome: &mut ClientShellInput,
     ) {
         let agent_first = self.config.agent_first_sidebar;
+        let pane_visible = !self.focused_pane_hidden_by_desk();
         let Some(action) = self.snapshot.as_deref().and_then(|snapshot| {
-            global_menu_items_for_mode(snapshot, agent_first)
+            global_menu_items_for_state(snapshot, agent_first, pane_visible)
                 .get(index)
                 .map(|(_, action)| *action)
         }) else {
@@ -129,12 +126,13 @@ impl ClientShellState {
             }
             ClientGlobalMenuAction::WhatsNew => self.open_release_notes(),
             ClientGlobalMenuAction::QuickAsk => self.open_quick_ask_overlay(),
-            ClientGlobalMenuAction::SplitSteer => self.open_harness_picker(
-                None,
-                super::harness_picker::HarnessPlacement::SplitRight,
-                super::harness_picker::HarnessPairMode::SteerSibling,
-            ),
-            ClientGlobalMenuAction::ManageAccounts => self.open_usage_add_account_overlay(),
+            ClientGlobalMenuAction::NewSession => self.new_session(outcome),
+            ClientGlobalMenuAction::NewPane if pane_visible => self.open_split_picker(None, false),
+            ClientGlobalMenuAction::SplitSteer if pane_visible => {
+                self.open_split_picker(None, true)
+            }
+            ClientGlobalMenuAction::NewPane | ClientGlobalMenuAction::SplitSteer => {}
+            ClientGlobalMenuAction::AddAccount => self.open_usage_add_account_overlay(),
         }
         outcome.repaint = true;
     }

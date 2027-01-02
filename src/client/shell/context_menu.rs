@@ -4,8 +4,25 @@ impl ClientContextMenuOverlay {
     pub(super) fn items(&self) -> Vec<ClientContextMenuItem> {
         use ClientContextMenuAction as Action;
 
-        let item = |label, action| ClientContextMenuItem { label, action };
+        let item = |label: &str, action| ClientContextMenuItem {
+            label: label.to_owned(),
+            action,
+        };
         match &self.target {
+            ClientContextMenuTarget::Desk {
+                can_add,
+                can_delete,
+                ..
+            } => {
+                let mut items = vec![item("Rename desk", Action::DeskRename)];
+                if *can_add {
+                    items.push(item("New desk", Action::DeskNew));
+                }
+                if *can_delete {
+                    items.push(item("Delete desk", Action::DeskDelete));
+                }
+                items
+            }
             ClientContextMenuTarget::Workspace { is_git: false, .. } => {
                 vec![item("Rename", Action::Rename), item("Close", Action::Close)]
             }
@@ -57,53 +74,62 @@ impl ClientContextMenuOverlay {
                 orchestrator,
                 ..
             } => {
-                let mut items = Vec::new();
-                match orchestrator {
-                    PaneOrchestratorMenu::Hidden => {}
-                    PaneOrchestratorMenu::Make => {
-                        items.push(item("Make orchestrator", Action::PaneSetOrchestrator));
-                    }
-                    PaneOrchestratorMenu::TakeOver => {
-                        items.push(item(
-                            "Swap orchestrator to here",
-                            Action::PaneSetOrchestrator,
-                        ));
-                    }
-                    PaneOrchestratorMenu::Current {
-                        swap_to,
-                        acts_for_user,
-                    } => {
-                        if swap_to.is_some() {
-                            items.push(item("Swap orchestrator", Action::PaneSwapOrchestrator));
+                if self.orchestration {
+                    let mut items = vec![item("‹ Back", Action::Back)];
+                    items.push(item("Split & steer…", Action::AgentSplitSteer));
+                    match orchestrator {
+                        PaneOrchestratorMenu::Hidden => {}
+                        PaneOrchestratorMenu::Make => {
+                            items.push(item("Make orchestrator", Action::PaneSetOrchestrator));
                         }
-                        if !acts_for_user {
-                            items.push(item("Let it act for me", Action::PaneSetOrchestrator));
+                        PaneOrchestratorMenu::TakeOver => {
+                            items.push(item(
+                                "Swap orchestrator to here",
+                                Action::PaneSetOrchestrator,
+                            ));
                         }
-                        items.push(item("Clear orchestrator", Action::PaneClearOrchestrator));
+                        PaneOrchestratorMenu::Current {
+                            swap_to,
+                            acts_for_user,
+                        } => {
+                            if swap_to.is_some() {
+                                items.push(item("Swap orchestrator", Action::PaneSwapOrchestrator));
+                            }
+                            if !acts_for_user {
+                                items.push(item("Let it act for me", Action::PaneSetOrchestrator));
+                            }
+                            items.push(item("Clear orchestrator", Action::PaneClearOrchestrator));
+                        }
                     }
+                    return items;
                 }
-                items.push(item("Rename pane", Action::RenamePane));
+                let mut items = vec![
+                    item("New pane…", Action::SplitLaunchHarness),
+                    item("Split right", Action::SplitRight),
+                    item("Split down", Action::SplitDown),
+                    item("Toggle zoom", Action::Zoom),
+                    item("Rename pane", Action::RenamePane),
+                ];
                 if *has_manual_label {
                     items.push(item("Clear pane name", Action::ClearPaneName));
                 }
                 if source_pane_id.is_some() {
                     items.push(item("Swap with focused pane", Action::SwapWithFocusedPane));
                 }
-                items.extend([
-                    item("Split right", Action::SplitRight),
-                    item("Split down", Action::SplitDown),
-                    item("Split & launch harness…", Action::SplitLaunchHarness),
-                    item("Zoom", Action::Zoom),
-                    item(
-                        if *right_click_passthrough {
-                            "Use Herdr right-click menu"
-                        } else {
-                            "Send right-clicks to pane"
-                        },
-                        Action::ToggleRightClickPassthrough,
-                    ),
-                    item("Close pane", Action::ClosePane),
-                ]);
+                items.push(item(
+                    if *right_click_passthrough {
+                        "Use Nucleon menu"
+                    } else {
+                        "Send right-clicks to pane"
+                    },
+                    Action::ToggleRightClickPassthrough,
+                ));
+                if matches!(orchestrator, PaneOrchestratorMenu::Hidden) {
+                    items.push(item("Split & steer…", Action::AgentSplitSteer));
+                } else {
+                    items.push(item("Orchestration", Action::Orchestration));
+                }
+                items.push(item("Close pane", Action::ClosePane));
                 items
             }
             ClientContextMenuTarget::Agent {
@@ -116,12 +142,35 @@ impl ClientContextMenuOverlay {
                 another_tab_boss,
                 can_be_boss,
                 has_active_goal,
+                other_desks,
+                can_add_desk,
                 ..
             } => {
                 use super::triage::AgentLane;
-                let mut items = vec![item("Rename", Action::Rename)];
+                if self.orchestration {
+                    let mut items = vec![item("‹ Back", Action::Back)];
+                    items.push(item("Split & steer…", Action::AgentSplitSteer));
+                    items.push(item("Spawn worker…", Action::AgentSpawnWorker));
+                    if *is_boss {
+                        items.push(item("Clear orchestrator", Action::AgentClearOrchestrator));
+                    } else if *can_be_boss {
+                        items.push(item(
+                            if *another_tab_boss {
+                                "Swap orchestrator to here"
+                            } else {
+                                "Make orchestrator"
+                            },
+                            Action::AgentSetOrchestrator,
+                        ));
+                    }
+                    return items;
+                }
+                let mut items = vec![
+                    item("New pane…", Action::SplitLaunchHarness),
+                    item("Rename session", Action::Rename),
+                ];
                 if session_key.is_some() {
-                    items.push(item("Re-title", Action::AgentRetitle));
+                    items.push(item("Regenerate title", Action::AgentRetitle));
                 }
                 items.push(item(
                     if *has_note { "Edit note" } else { "Add note" },
@@ -133,26 +182,6 @@ impl ClientContextMenuOverlay {
                 if *is_done {
                     items.push(item("Mark handled", Action::AgentMarkHandled));
                 }
-                items.push(item("Split & steer with harness…", Action::AgentSplitSteer));
-                items.push(item("Spawn worker…", Action::AgentSpawnWorker));
-                if *is_boss {
-                    items.push(item("Clear orchestrator", Action::AgentClearOrchestrator));
-                } else if *can_be_boss {
-                    items.push(item(
-                        if *another_tab_boss {
-                            "Swap orchestrator to here"
-                        } else {
-                            "Make orchestrator"
-                        },
-                        Action::AgentSetOrchestrator,
-                    ));
-                }
-                if *has_active_goal {
-                    items.push(item("Stop goal", Action::AgentStopGoal));
-                }
-                if retire.is_some() {
-                    items.push(item("Remove merged worktree", Action::AgentRemoveWorktree));
-                }
                 if *lane != AgentLane::Now {
                     items.push(item("Move to Now", Action::AgentMoveNow));
                 }
@@ -161,6 +190,22 @@ impl ClientContextMenuOverlay {
                 }
                 if *lane != AgentLane::Later {
                     items.push(item("Move to Later", Action::AgentMoveLater));
+                }
+                for (index, name) in other_desks {
+                    items.push(ClientContextMenuItem {
+                        label: format!("Move to {name}"),
+                        action: Action::AgentMoveToDesk(*index),
+                    });
+                }
+                if *can_add_desk {
+                    items.push(item("Move to new desk…", Action::AgentMoveToNewDesk));
+                }
+                items.push(item("Orchestration", Action::Orchestration));
+                if *has_active_goal {
+                    items.push(item("Stop goal", Action::AgentStopGoal));
+                }
+                if retire.is_some() {
+                    items.push(item("Remove merged worktree", Action::AgentRemoveWorktree));
                 }
                 items.push(item("Close session", Action::AgentClose));
                 items
@@ -206,6 +251,9 @@ impl ClientContextMenuOverlay {
     }
 
     pub(super) fn footer_lines(&self) -> &[String] {
+        if !self.orchestration {
+            return &[];
+        }
         match &self.target {
             ClientContextMenuTarget::Agent {
                 recent_approvals, ..
@@ -223,6 +271,7 @@ impl ClientShellState {
         };
         let has_hidden = !self.usage.accounts.hidden.is_empty();
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            orchestration: false,
             target: ClientContextMenuTarget::UsageAccount {
                 key: meta.key,
                 provider: meta.provider,
@@ -240,6 +289,7 @@ impl ClientShellState {
     pub(super) fn open_usage_panel_context_menu(&mut self, x: u16, y: u16) {
         let has_hidden = !self.usage.accounts.hidden.is_empty();
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            orchestration: false,
             target: ClientContextMenuTarget::UsagePanel { has_hidden },
             x,
             y,
@@ -301,11 +351,7 @@ impl ClientShellState {
             .keybinds
             .custom_commands
             .iter()
-            .find(|cmd| {
-                cmd.command.contains("herdr-telemetry")
-                    || cmd.command.contains("nucleon-telemetry")
-                    || cmd.command.contains("nucleonic-telemetry")
-            })
+            .find(|cmd| super::session_launcher::is_telemetry_command(cmd))
             .cloned()
         {
             self.record_binding(crate::input::KeybindMatch::Command(command), outcome);
@@ -336,6 +382,7 @@ impl ClientShellState {
             self.group_is_collapsed(&self.active_endpoint_id, &worktree.key)
         });
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            orchestration: false,
             target: ClientContextMenuTarget::Workspace {
                 workspace_id,
                 is_git: worktree.is_some() || workspace.branch.is_some(),
@@ -343,6 +390,24 @@ impl ClientShellState {
                 has_worktree_children,
                 close_group,
                 collapsed,
+            },
+            x,
+            y,
+            highlighted: 0,
+        }));
+    }
+
+    pub(super) fn open_desk_context_menu(&mut self, desk_id: String, x: u16, y: u16) {
+        let count = self.triage.desks().len();
+        if !self.triage.desks().iter().any(|desk| desk.id == desk_id) {
+            return;
+        }
+        self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            orchestration: false,
+            target: ClientContextMenuTarget::Desk {
+                desk_id,
+                can_add: count < super::triage::MAX_DESKS,
+                can_delete: count > 1,
             },
             x,
             y,
@@ -359,6 +424,7 @@ impl ClientShellState {
             return;
         };
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            orchestration: false,
             target: ClientContextMenuTarget::Tab {
                 tab_id,
                 workspace_id: tab.workspace_id.clone(),
@@ -420,6 +486,16 @@ impl ClientShellState {
         let workspace_id = agent.workspace_id.clone();
         let tab_id = agent.tab_id.clone();
         let can_be_boss = !super::boss_ledger::is_restricted_agent(agent);
+        let current_desk_id = self.triage.desk_for_agent(&endpoint_id, agent).to_owned();
+        let other_desks = self
+            .triage
+            .desks()
+            .iter()
+            .enumerate()
+            .filter(|(_, desk)| desk.id != current_desk_id)
+            .map(|(index, desk)| (index, desk.name.clone()))
+            .collect();
+        let can_add_desk = self.triage.desks().len() < super::triage::MAX_DESKS;
         let tab_panes: HashSet<String> = self
             .endpoints
             .iter()
@@ -454,6 +530,7 @@ impl ClientShellState {
         };
         self.hovered_agent_note = None;
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            orchestration: false,
             target: ClientContextMenuTarget::Agent {
                 endpoint_id,
                 pane_id,
@@ -472,6 +549,8 @@ impl ClientShellState {
                 can_be_boss,
                 has_active_goal,
                 recent_approvals,
+                other_desks,
+                can_add_desk,
             },
             x,
             y,
@@ -753,7 +832,7 @@ impl ClientShellState {
         entry: &super::triage::TriageEntry,
         outcome: &mut ClientShellInput,
     ) {
-        self.sync_triage_metadata_with_retitle(endpoint_id, pane_id, entry, None, outcome);
+        self.sync_triage_metadata_inner(endpoint_id, pane_id, entry, None, false, outcome);
     }
 
     fn sync_triage_metadata_with_retitle(
@@ -762,6 +841,18 @@ impl ClientShellState {
         pane_id: &str,
         entry: &super::triage::TriageEntry,
         retitle_nonce: Option<String>,
+        outcome: &mut ClientShellInput,
+    ) {
+        self.sync_triage_metadata_inner(endpoint_id, pane_id, entry, retitle_nonce, false, outcome);
+    }
+
+    fn sync_triage_metadata_inner(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        pane_id: &str,
+        entry: &super::triage::TriageEntry,
+        retitle_nonce: Option<String>,
+        force_clear_desk: bool,
         outcome: &mut ClientShellInput,
     ) {
         let mut tokens = HashMap::new();
@@ -775,6 +866,23 @@ impl ClientShellState {
         );
         tokens.insert("triage_name".to_owned(), entry.name.clone());
         tokens.insert("triage_note".to_owned(), entry.note.clone());
+        let desk_token = if force_clear_desk {
+            None
+        } else {
+            let candidate = entry.desk.as_deref().or_else(|| {
+                self.find_endpoint_agent(endpoint_id, pane_id)
+                    .and_then(|agent| super::triage::token_value(&agent.tokens, "triage_desk"))
+            });
+            candidate
+                .map(str::trim)
+                .filter(|id| {
+                    !id.is_empty()
+                        && *id != self.triage.default_desk_id()
+                        && self.triage.desks().iter().any(|desk| desk.id == *id)
+                })
+                .map(str::to_owned)
+        };
+        tokens.insert("triage_desk".to_owned(), desk_token);
         if let Some(nonce) = retitle_nonce {
             tokens.insert("triage_retitle".to_owned(), Some(nonce));
         }
@@ -939,6 +1047,7 @@ impl ClientShellState {
             .clone()
             .filter(|focused| focused != &pane_id);
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            orchestration: false,
             target: ClientContextMenuTarget::Pane {
                 pane_id,
                 workspace_id: pane.workspace_id.clone(),
@@ -965,18 +1074,53 @@ impl ClientShellState {
             .clamp(0, item_count.saturating_sub(1) as isize) as usize;
     }
 
+    pub(super) fn context_menu_level(&mut self, enter: bool, outcome: &mut ClientShellInput) {
+        let Some(ClientShellOverlay::ContextMenu(menu)) = self.overlay.as_mut() else {
+            return;
+        };
+        if enter {
+            if menu
+                .items()
+                .get(menu.highlighted)
+                .is_some_and(|row| row.action == ClientContextMenuAction::Orchestration)
+            {
+                menu.orchestration = true;
+                menu.highlighted = 1;
+            }
+        } else if menu.orchestration {
+            menu.orchestration = false;
+            menu.highlighted = menu
+                .items()
+                .iter()
+                .position(|row| row.action == ClientContextMenuAction::Orchestration)
+                .unwrap_or(0);
+        } else {
+            self.overlay = None;
+        }
+        outcome.repaint = true;
+    }
+
     pub(super) fn activate_context_menu_item(
         &mut self,
         index: usize,
         outcome: &mut ClientShellInput,
     ) {
-        let Some(ClientShellOverlay::ContextMenu(menu)) = self.overlay.take() else {
+        let Some(ClientShellOverlay::ContextMenu(mut menu)) = self.overlay.take() else {
             return;
         };
         let Some(action) = menu.items().get(index).map(|item| item.action) else {
             outcome.repaint = true;
             return;
         };
+        if matches!(
+            action,
+            ClientContextMenuAction::Back | ClientContextMenuAction::Orchestration
+        ) {
+            menu.highlighted = index;
+            self.overlay = Some(ClientShellOverlay::ContextMenu(menu));
+            self.context_menu_level(action == ClientContextMenuAction::Orchestration, outcome);
+            return;
+        }
         match menu.target {
             ClientContextMenuTarget::Workspace {
                 workspace_id,
@@ -987,6 +1131,9 @@ impl ClientShellState {
                 tab_id,
                 workspace_id,
             } => self.activate_tab_context_action(tab_id, workspace_id, action, outcome),
+            ClientContextMenuTarget::Desk { desk_id, .. } => {
+                self.activate_desk_context_action(desk_id, action, outcome);
+            }
             ClientContextMenuTarget::Pane {
                 pane_id,
                 workspace_id,
@@ -1178,17 +1325,15 @@ impl ClientShellState {
                 self.mark_session_companions_handled(&endpoint_id, &pane_id);
                 self.sync_triage_metadata(&endpoint_id, &pane_id, &entry, outcome);
             }
-            ClientContextMenuAction::AgentSplitSteer => {
+            ClientContextMenuAction::SplitLaunchHarness
+            | ClientContextMenuAction::AgentSplitSteer => {
                 if endpoint_id == self.active_endpoint_id {
-                    self.open_harness_picker(
+                    self.open_split_picker(
                         Some(pane_id),
-                        super::harness_picker::HarnessPlacement::SplitRight,
-                        super::harness_picker::HarnessPairMode::SteerSibling,
+                        action == ClientContextMenuAction::AgentSplitSteer,
                     );
                 } else {
-                    self.set_endpoint_error(
-                        "Switch to that machine first to split & steer its pane",
-                    );
+                    self.set_endpoint_error("Switch to that machine first to add a pane");
                 }
             }
             ClientContextMenuAction::AgentSpawnWorker => {
@@ -1255,6 +1400,14 @@ impl ClientShellState {
                     self.focus_first_now_agent_if_other(&endpoint_id, &pane_id, outcome);
                 }
             }
+            ClientContextMenuAction::AgentMoveToDesk(index) => {
+                if let Some(desk_id) = self.triage.desks().get(index).map(|desk| desk.id.clone()) {
+                    self.move_session_to_desk(&endpoint_id, &pane_id, &desk_id, outcome);
+                }
+            }
+            ClientContextMenuAction::AgentMoveToNewDesk => {
+                self.open_new_desk_overlay_with(Some((endpoint_id, pane_id)));
+            }
             ClientContextMenuAction::AgentClose => {
                 self.request_agent_session_close(
                     endpoint_id,
@@ -1263,6 +1416,84 @@ impl ClientShellState {
                     pane_id,
                     outcome,
                 );
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_desk_context_action(
+        &mut self,
+        desk_id: String,
+        action: ClientContextMenuAction,
+        outcome: &mut ClientShellInput,
+    ) {
+        match action {
+            ClientContextMenuAction::DeskRename => {
+                self.open_rename_desk_overlay(&desk_id);
+            }
+            ClientContextMenuAction::DeskNew => {
+                self.open_new_desk_overlay();
+            }
+            ClientContextMenuAction::DeskDelete => {
+                let merge = self.config.agent_first_sidebar;
+                let affected = self
+                    .endpoints
+                    .iter()
+                    .filter(|endpoint| endpoint.status == ClientEndpointStatus::Online)
+                    .flat_map(|endpoint| {
+                        let Some(snapshot) = endpoint.snapshot.as_deref() else {
+                            return Vec::new();
+                        };
+                        let mut seen = HashSet::new();
+                        let mut panes = Vec::new();
+                        for agent in &snapshot.agents {
+                            let on_desk = self.triage.desk_for_agent(&endpoint.endpoint_id, agent)
+                                == desk_id
+                                || super::triage::token_value(&agent.tokens, "triage_desk")
+                                    == Some(desk_id.as_str());
+                            if !on_desk {
+                                continue;
+                            }
+                            let members =
+                                super::tab_sessions::members(snapshot, &agent.pane_id, merge);
+                            if members.is_empty() {
+                                if seen.insert(agent.pane_id.clone()) {
+                                    panes.push((
+                                        endpoint.endpoint_id.clone(),
+                                        agent.pane_id.clone(),
+                                        agent.clone(),
+                                    ));
+                                }
+                            } else {
+                                for member in members {
+                                    if seen.insert(member.pane_id.clone()) {
+                                        panes.push((
+                                            endpoint.endpoint_id.clone(),
+                                            member.pane_id.clone(),
+                                            member.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        panes
+                    })
+                    .collect::<Vec<_>>();
+                if self.triage.delete_desk(&desk_id) {
+                    for (endpoint_id, pane_id, agent) in affected {
+                        let mut entry = self.triage.resolve(&endpoint_id, &agent);
+                        entry.desk = None;
+                        self.sync_triage_metadata_inner(
+                            &endpoint_id,
+                            &pane_id,
+                            &entry,
+                            None,
+                            true,
+                            outcome,
+                        );
+                    }
+                    self.focus_active_desk_session(outcome);
+                }
             }
             _ => {}
         }
@@ -1483,11 +1714,11 @@ impl ClientShellState {
                     outcome,
                 );
             }
-            ClientContextMenuAction::SplitLaunchHarness => {
-                self.open_harness_picker(
+            ClientContextMenuAction::SplitLaunchHarness
+            | ClientContextMenuAction::AgentSplitSteer => {
+                self.open_split_picker(
                     Some(pane_id),
-                    super::harness_picker::HarnessPlacement::SplitRight,
-                    super::harness_picker::HarnessPairMode::SteerSibling,
+                    action == ClientContextMenuAction::AgentSplitSteer,
                 );
             }
             ClientContextMenuAction::Zoom => self.push_endpoint_method(

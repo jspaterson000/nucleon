@@ -630,11 +630,9 @@ rows = [["state_icon", "$session_title"], ["state_text", "$agent_icon"]]
     let add_idx = match state.overlay.as_ref() {
         Some(ClientShellOverlay::ContextMenu(menu)) => {
             let items = menu.items();
-            assert!(
-                !items
-                    .iter()
-                    .any(|item| item.action == ClientContextMenuAction::AgentClearNote)
-            );
+            assert!(!items
+                .iter()
+                .any(|item| item.action == ClientContextMenuAction::AgentClearNote));
             items
                 .iter()
                 .position(|item| {

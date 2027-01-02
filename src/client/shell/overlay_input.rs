@@ -198,8 +198,12 @@ impl ClientShellState {
             scroll: 0,
             filter: None,
         };
-        let rows =
-            render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, &navigator);
+        let rows = render::client_navigator_rows_in_desk(
+            &self.endpoints,
+            &self.active_endpoint_id,
+            &navigator,
+            &self.triage,
+        );
         navigator.selected = rows
             .iter()
             .find(|row| row.current)
@@ -211,8 +215,12 @@ impl ClientShellState {
         let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() else {
             return;
         };
-        let rows =
-            render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
+        let rows = render::client_navigator_rows_in_desk(
+            &self.endpoints,
+            &self.active_endpoint_id,
+            navigator,
+            &self.triage,
+        );
         if rows.is_empty() {
             navigator.selected = None;
             return;
@@ -228,8 +236,12 @@ impl ClientShellState {
         let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() else {
             return;
         };
-        let rows =
-            render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
+        let rows = render::client_navigator_rows_in_desk(
+            &self.endpoints,
+            &self.active_endpoint_id,
+            navigator,
+            &self.triage,
+        );
         let viewport_rows = viewport_rows.max(1);
         navigator.scroll = scroll.min(rows.len().saturating_sub(viewport_rows));
         let selected =
@@ -243,8 +255,12 @@ impl ClientShellState {
         let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() else {
             return;
         };
-        let rows =
-            render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
+        let rows = render::client_navigator_rows_in_desk(
+            &self.endpoints,
+            &self.active_endpoint_id,
+            navigator,
+            &self.triage,
+        );
         let Some(selected) =
             super::aggregate_navigation::navigator_selected_index(&rows, navigator)
         else {
@@ -276,10 +292,11 @@ impl ClientShellState {
     pub(super) fn accept_navigator_selection(&mut self, outcome: &mut ClientShellInput) {
         let target = self.overlay.as_ref().and_then(|overlay| match overlay {
             ClientShellOverlay::Navigator(navigator) => {
-                let rows = render::client_navigator_rows(
+                let rows = render::client_navigator_rows_in_desk(
                     &self.endpoints,
                     &self.active_endpoint_id,
                     navigator,
+                    &self.triage,
                 );
                 super::aggregate_navigation::selected_navigator_target(&rows, navigator)
             }
@@ -616,15 +633,13 @@ impl ClientShellState {
 
         if matches!(self.overlay, Some(ClientShellOverlay::ContextMenu(_))) {
             match key.code {
-                KeyCode::Esc => {
-                    self.overlay = None;
-                    outcome.repaint = true;
-                }
-                KeyCode::Up => {
+                KeyCode::Esc | KeyCode::Left => self.context_menu_level(false, outcome),
+                KeyCode::Right => self.context_menu_level(true, outcome),
+                KeyCode::Up | KeyCode::Char('k') => {
                     self.move_context_menu_selection(-1);
                     outcome.repaint = true;
                 }
-                KeyCode::Down => {
+                KeyCode::Down | KeyCode::Char('j') => {
                     self.move_context_menu_selection(1);
                     outcome.repaint = true;
                 }
@@ -727,13 +742,16 @@ impl ClientShellState {
             }
             if matches!(code, KeyCode::End | KeyCode::Char('G')) && modifiers.is_empty() {
                 let last = self.overlay.as_ref().and_then(|overlay| match overlay {
-                    ClientShellOverlay::Navigator(navigator) => render::client_navigator_rows(
-                        &self.endpoints,
-                        &self.active_endpoint_id,
-                        navigator,
-                    )
-                    .last()
-                    .map(|row| row.target.clone()),
+                    ClientShellOverlay::Navigator(navigator) => {
+                        render::client_navigator_rows_in_desk(
+                            &self.endpoints,
+                            &self.active_endpoint_id,
+                            navigator,
+                            &self.triage,
+                        )
+                        .last()
+                        .map(|row| row.target.clone())
+                    }
                     _ => None,
                 });
                 if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {
@@ -1057,6 +1075,19 @@ impl ClientShellState {
                     label: Some(trimmed.to_owned()),
                 },
             )),
+            ClientRenameTarget::NewDesk { move_session } => {
+                if let Some(desk_id) = self.triage.create_desk(trimmed) {
+                    if let Some((endpoint_id, pane_id)) = move_session {
+                        self.move_session_to_desk(&endpoint_id, &pane_id, &desk_id, outcome);
+                    }
+                    self.focus_active_desk_session(outcome);
+                }
+                None
+            }
+            ClientRenameTarget::RenameDesk { desk_id } => {
+                self.triage.rename_desk(&desk_id, trimmed);
+                None
+            }
         };
         if let Some(method) = method {
             self.push_endpoint_method(method, outcome);

@@ -463,9 +463,12 @@ impl ClientShellState {
             }
             (
                 PendingEndpointKind::WorktreeCreate,
-                Ok(ResponseResult::WorktreeCreated { tab, .. }),
+                Ok(ResponseResult::WorktreeCreated { tab, root_pane, .. }),
             ) => {
                 self.overlay = None;
+                let active_ep = self.active_endpoint_id.clone();
+                let desk_id = self.triage.active_desk_id().to_owned();
+                self.assign_pane_to_desk(&active_ep, &root_pane.pane_id, &desk_id, outcome);
                 self.push_endpoint_method(
                     crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget {
                         tab_id: tab.tab_id,
@@ -474,8 +477,23 @@ impl ClientShellState {
                 );
                 true
             }
-            (PendingEndpointKind::WorktreeOpen, Ok(ResponseResult::WorktreeOpened { .. }))
-            | (
+            (
+                PendingEndpointKind::WorktreeOpen,
+                Ok(ResponseResult::WorktreeOpened {
+                    root_pane,
+                    already_open,
+                    ..
+                }),
+            ) => {
+                self.overlay = None;
+                if !already_open {
+                    let active_ep = self.active_endpoint_id.clone();
+                    let desk_id = self.triage.active_desk_id().to_owned();
+                    self.assign_pane_to_desk(&active_ep, &root_pane.pane_id, &desk_id, outcome);
+                }
+                true
+            }
+            (
                 PendingEndpointKind::WorktreeRemove { .. },
                 Ok(ResponseResult::WorktreeRemoved { .. }),
             ) => {

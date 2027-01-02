@@ -527,3 +527,132 @@ fn close_confirmation_error_becomes_client_owned_overlay_and_stable_workspace_cl
             if params.workspace_id == "ws_1" && !params.close_group
     ));
 }
+
+#[test]
+fn session_controls_and_shortcuts_work_with_and_without_remote_machines() {
+    use super::super::harness_picker::HarnessPairMode;
+    let single = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    for mut state in [single, super::endpoints::state_with_remote().0] {
+        let config: Config = toml::from_str(
+            r#"
+[keys]
+prefix = "ctrl+space"
+split_vertical = "alt+shift+enter"
+split_horizontal = "alt+enter"
+"#,
+        )
+        .unwrap();
+        state.config = ClientShellConfig::from_config(&config);
+        state.config.agent_first_sidebar = true;
+        state.sidebar_width = 48;
+        state.set_snapshot(Box::new(snapshot()));
+        state.set_pane_surface(surface());
+        let frame = state.compose(132, 35).unwrap();
+        let text = frame_rows(&frame).join("\n");
+        assert!(
+            text.contains("+ session") && text.contains("+ pane"),
+            "{text}"
+        );
+        let button = state.hits.new_pane;
+        assert!(!button.is_empty() && !state.hits.help_button.is_empty());
+        state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: button.x + 2,
+            row: button.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+        let Some(ClientShellOverlay::HarnessPicker(picker)) = &state.overlay else {
+            panic!("+ pane did not open the picker");
+        };
+        assert_eq!(picker.mode, HarnessPairMode::Independent);
+        assert_eq!(picker.choices[picker.selected].id, "shell");
+        state.handle_input_bytes(b"\x1b");
+        state.handle_input_bytes(b"\x1b[112;4u");
+        assert!(matches!(
+            state.overlay,
+            Some(ClientShellOverlay::HarnessPicker(_))
+        ));
+        state.handle_input_bytes(b"\x1b");
+        assert!(state.overlay.is_none());
+        for key in [b'm', b't', b'.'] {
+            state.handle_input_bytes(b"\x1b[32;5u");
+            assert_eq!(
+                state.mode,
+                ClientShellMode::Prefix,
+                "{}",
+                state.config.keybinds.primary_prefix_label()
+            );
+            state.handle_input_bytes(&[key]);
+            assert!(
+                state.overlay.is_some(),
+                "missing overlay for {}",
+                char::from(key)
+            );
+            let frame = state.compose(132, 35).unwrap();
+            let text = frame_rows(&frame).join("\n");
+            match key {
+                b'm' => assert_eq!(text.matches("Help & shortcuts").count(), 1, "{text}"),
+                b't' => assert!(text.contains("Close session"), "{text}"),
+                _ => assert!(
+                    text.lines()
+                        .any(|row| row.contains("Split right") && row.contains("alt+shift+enter")),
+                    "{text}"
+                ),
+            }
+            state.handle_input_bytes(b"\x1b");
+        }
+    }
+}
+
+#[test]
+fn menu_navigation_preserves_targets_and_skips_section_lines() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.config.agent_first_sidebar = true;
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.open_agent_context_menu(ClientEndpointId::Local, "pane_1".into(), 88, 12);
+    let Some(ClientShellOverlay::ContextMenu(menu)) = &state.overlay else {
+        panic!("session")
+    };
+    let index = menu
+        .items()
+        .iter()
+        .position(|row| row.action == ClientContextMenuAction::Orchestration)
+        .unwrap();
+    state.move_context_menu_selection(index as isize);
+    state.handle_input_bytes(b"\x1b[C");
+    let Some(ClientShellOverlay::ContextMenu(menu)) = &state.overlay else {
+        panic!("roles")
+    };
+    assert!(
+        menu.orchestration
+            && menu
+                .items()
+                .iter()
+                .any(|row| row.action == ClientContextMenuAction::AgentSpawnWorker)
+    );
+    state.handle_input_bytes(b"\x1b");
+    let Some(ClientShellOverlay::ContextMenu(menu)) = &state.overlay else {
+        panic!("back")
+    };
+    assert!(!menu.orchestration);
+    assert_eq!(menu.highlighted, index);
+    assert!(
+        matches!(&menu.target, ClientContextMenuTarget::Agent { pane_id, .. } if pane_id == "pane_1")
+    );
+    state.move_context_menu_selection(100);
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 28, 6));
+    let Some(ClientShellOverlay::ContextMenu(menu)) = &state.overlay else {
+        panic!("session")
+    };
+    let drawn = render::render_context_menu(&mut buffer, menu, &state.config).unwrap();
+    assert_eq!(drawn.menu_rows.last().unwrap().1, menu.highlighted);
+    assert!(drawn
+        .menu_rows
+        .iter()
+        .all(|(rect, _)| rect.bottom() < drawn.area.bottom()));
+    state.activate_context_menu_item(0, &mut Default::default());
+    assert!(
+        matches!(&state.overlay, Some(ClientShellOverlay::HarnessPicker(p)) if p.origin_pane_id == "pane_1")
+    );
+}

@@ -295,6 +295,9 @@ pub(super) fn aggregate_agent_rows_triaged<'a>(
     merge: bool,
 ) -> Vec<AggregateAgentRow<'a>> {
     let mut rows = aggregate_agent_rows(endpoints, active_endpoint_id, sort, merge);
+    if merge {
+        rows.retain(|row| triage.matches_active_desk(row.endpoint.endpoint_id, row.agent));
+    }
     // A selected agent view owns the order; triage only sorts the plain list.
     let custom_view = endpoints
         .iter()
@@ -325,10 +328,11 @@ pub(super) fn aggregate_agent_rows_triaged<'a>(
         // While stepping with Option+Up/Down, preserve the frozen relative order of
         // already-listed sessions so transient focus/redraw status changes never jump
         // rows out from under the cursor.
-        if rows
-            .iter()
-            .any(|row| triage.nav_frozen_position(row.endpoint.endpoint_id, &row.agent.pane_id).is_some())
-        {
+        if rows.iter().any(|row| {
+            triage
+                .nav_frozen_position(row.endpoint.endpoint_id, &row.agent.pane_id)
+                .is_some()
+        }) {
             rows.sort_by_key(|row| {
                 let entry = triage.resolve(row.endpoint.endpoint_id, row.agent);
                 let members =
@@ -397,10 +401,29 @@ pub(super) fn online_agent_targets(
         .collect()
 }
 
+#[cfg(test)]
 pub(super) fn navigator_rows(
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
     navigator: &ClientNavigatorOverlay,
+) -> Vec<ClientNavigatorRow> {
+    navigator_rows_filtered(endpoints, active_endpoint_id, navigator, None)
+}
+
+pub(super) fn navigator_rows_in_desk(
+    endpoints: &[ClientShellEndpoint],
+    active_endpoint_id: &ClientEndpointId,
+    navigator: &ClientNavigatorOverlay,
+    triage: &super::triage::TriageState,
+) -> Vec<ClientNavigatorRow> {
+    navigator_rows_filtered(endpoints, active_endpoint_id, navigator, Some(triage))
+}
+
+fn navigator_rows_filtered(
+    endpoints: &[ClientShellEndpoint],
+    active_endpoint_id: &ClientEndpointId,
+    navigator: &ClientNavigatorOverlay,
+    triage: Option<&super::triage::TriageState>,
 ) -> Vec<ClientNavigatorRow> {
     let query = navigator.query.trim().to_lowercase();
     let filter = |status| match navigator.filter {
@@ -460,6 +483,8 @@ pub(super) fn navigator_rows(
                     .map(Vec::as_slice)
                     .unwrap_or_default();
                 let multiple_tabs = workspace_tabs.len() > 1;
+                let mut workspace_panes = 0usize;
+                let mut workspace_visible_panes = 0usize;
                 for tab in workspace_tabs {
                     let tab_matches = workspace_matches || text(&tab.label);
                     let tab_panes = panes_by_tab
@@ -467,7 +492,20 @@ pub(super) fn navigator_rows(
                         .map(Vec::as_slice)
                         .unwrap_or_default();
                     for (index, pane) in tab_panes.iter().enumerate() {
+                        workspace_panes += 1;
                         let agent = agents.get(pane.pane_id.as_str()).copied();
+                        let in_desk = triage.is_none_or(|triage| {
+                            triage.desk_for_tab(
+                                &endpoint.endpoint_id,
+                                snapshot,
+                                &pane.pane_id,
+                                true,
+                            ) == triage.active_desk_id()
+                        });
+                        if !in_desk {
+                            continue;
+                        }
+                        workspace_visible_panes += 1;
                         let status = agent
                             .map_or(crate::api::schema::AgentStatus::Unknown, |agent| {
                                 agent.agent_status
@@ -541,6 +579,9 @@ pub(super) fn navigator_rows(
                             });
                         }
                     }
+                }
+                if workspace_panes > 0 && workspace_visible_panes == 0 {
+                    continue;
                 }
                 if !filtering
                     || !children.is_empty()

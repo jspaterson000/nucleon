@@ -40,9 +40,10 @@ pub(crate) fn render_client_overlay(
     s: &ClientShellSnapshot,
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
-    k: &LiveKeybindConfig,
-    p: &Palette,
+    triage: &super::triage::TriageState,
+    config: &ClientShellConfig,
 ) -> Option<OverlayRender> {
+    let (k, p) = (&config.keybinds, &config.palette);
     if !matches!(
         o,
         ClientShellOverlay::Navigator(_)
@@ -64,9 +65,9 @@ pub(crate) fn render_client_overlay(
         }
         ClientShellOverlay::Rename(v) => render_rename_overlay(b, v, p),
         ClientShellOverlay::ConfirmClose(v) => render_confirm_close_overlay(b, v, p),
-        ClientShellOverlay::Help(v) => render_help_overlay(b, v, k, p),
+        ClientShellOverlay::Help(v) => render_help_overlay(b, v, config),
         ClientShellOverlay::Navigator(v) => {
-            render_navigator_overlay(b, v, endpoints, active_endpoint_id, p)
+            render_navigator_overlay(b, v, endpoints, active_endpoint_id, triage, p)
         }
         ClientShellOverlay::Settings(v) => {
             settings_overlay::render_settings_overlay(b, v, s.integration_updates_available, p)
@@ -91,211 +92,302 @@ pub(crate) fn render_client_overlay(
     }
 }
 
+struct MenuRow<'a> {
+    label: &'a str,
+    section: &'static str,
+    hint: &'a str,
+    danger: bool,
+    badge: bool,
+}
+
+fn hint(keys: &crate::config::ActionKeybinds) -> &str {
+    keys.bindings
+        .iter()
+        .find(|b| b.trigger.is_direct())
+        .or_else(|| keys.bindings.first())
+        .map_or("", |b| &b.label)
+}
+
+fn session_hint(keys: &LiveKeybindConfig) -> &str {
+    super::super::session_launcher::shortcut(keys)
+        .unwrap_or_else(|| hint(&keys.keybinds.new_workspace))
+}
+
 pub(crate) fn render_global_menu(
     buffer: &mut Buffer,
     launcher: Rect,
     menu: &ClientGlobalMenuOverlay,
     snapshot: &ClientShellSnapshot,
-    agent_first: bool,
-    palette: &Palette,
+    config: &ClientShellConfig,
+    pane_visible: bool,
 ) -> Option<OverlayRender> {
-    let items = super::super::global_menu::global_menu_items_for_mode(snapshot, agent_first);
-    let screen = buffer.area;
-    let width = items
-        .iter()
-        .map(|(label, action)| {
-            display_width(label)
-                + u16::from(super::super::global_menu::global_menu_item_has_badge(
-                    snapshot, *action,
-                )) * 2
+    use super::super::global_menu::{self, ClientGlobalMenuAction::*};
+    use crate::input::KeybindAction as Key;
+    let k = &config.keybinds.keybinds;
+    let items = global_menu::global_menu_items_for_state(
+        snapshot,
+        config.agent_first_sidebar,
+        pane_visible,
+    );
+    let entries = items
+        .into_iter()
+        .map(|(label, action)| MenuRow {
+            label,
+            section: match action {
+                NewSession | NewPane | QuickAsk | SplitSteer => "",
+                Binding(Key::Detach) => "connection",
+                _ => "preferences",
+            },
+            hint: match action {
+                NewSession => session_hint(&config.keybinds),
+                NewPane => "alt+shift+p",
+                QuickAsk => "alt+q",
+                SplitSteer => "alt+shift+s",
+                Binding(Key::Help) => hint(&k.help),
+                Binding(Key::Settings) => hint(&k.settings),
+                Binding(Key::ReloadConfig) => hint(&k.reload_config),
+                Binding(Key::Detach) => hint(&k.detach),
+                _ => "",
+            },
+            danger: false,
+            badge: global_menu::global_menu_item_has_badge(snapshot, action),
         })
-        .max()
-        .unwrap_or(8)
-        .saturating_add(4)
-        .min(screen.width.max(1));
-    let height = (items.len() as u16)
-        .saturating_add(2)
-        .min(screen.height.max(1));
-    let x = launcher
-        .right()
-        .saturating_sub(width)
-        .min(screen.right().saturating_sub(width));
-    let y = launcher.y.saturating_sub(height).max(screen.y);
-    let rect = Rect::new(x, y, width, height);
-    let inner = panel(buffer, rect, palette.surface1, palette.panel_bg)?;
-    let mut rows = Vec::new();
-    for (index, (label, action)) in items.iter().enumerate() {
-        let row_y = inner.y.saturating_add(index as u16);
-        if row_y >= inner.bottom() {
-            break;
-        }
-        let row = Rect::new(inner.x, row_y, inner.width, 1);
-        let highlighted = index == menu.highlighted;
-        let style = if highlighted {
-            Style::default()
-                .fg(panel_contrast_fg(palette))
-                .bg(palette.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(palette.text).bg(palette.panel_bg)
-        };
-        buffer.set_style(row, style);
-        let has_badge = super::super::global_menu::global_menu_item_has_badge(snapshot, *action);
-        if has_badge {
-            let badge_style = if highlighted {
-                style
-            } else {
-                Style::default()
-                    .fg(palette.accent)
-                    .bg(palette.panel_bg)
-                    .add_modifier(Modifier::BOLD)
-            };
-            put_text(buffer, row.x, row.y, row.width.min(2), " ●", badge_style);
-            put_text(
-                buffer,
-                row.x.saturating_add(2),
-                row.y,
-                row.width.saturating_sub(2),
-                &format!(" {label}"),
-                style,
-            );
-        } else {
-            put_text(buffer, row.x, row.y, row.width, &format!(" {label}"), style);
-        }
-        rows.push((row, index));
-    }
-    Some(OverlayRender {
-        area: rect,
-        menu_rows: rows,
-        ..OverlayRender::default()
-    })
+        .collect::<Vec<_>>();
+    render_menu(
+        buffer,
+        launcher,
+        "Menu",
+        &entries,
+        menu.highlighted,
+        &[],
+        &config.palette,
+    )
 }
 
 pub(crate) fn render_context_menu(
     buffer: &mut Buffer,
     menu: &ClientContextMenuOverlay,
-    palette: &Palette,
+    config: &ClientShellConfig,
 ) -> Option<OverlayRender> {
-    let items = menu.items();
-    let footer = menu.footer_lines();
-    let screen = buffer.area;
-    let max_item_width = items
-        .iter()
-        .map(|item| display_width(item.label))
-        .max()
-        .unwrap_or(0);
-    let max_footer_width = footer
-        .iter()
-        .map(|line| display_width(line))
-        .max()
-        .unwrap_or(0)
-        .max(if footer.is_empty() { 0 } else { 16 });
-    let width = max_item_width
-        .max(max_footer_width.min(44))
-        .saturating_add(5)
-        .max(16)
-        .min(screen.width.max(1));
-    let footer_rows = if footer.is_empty() {
-        0u16
+    use ClientContextMenuAction::*;
+    use ClientContextMenuTarget as Target;
+    let title = if menu.orchestration {
+        "Orchestration"
     } else {
-        // divider + header + approval rows
-        (footer.len() as u16).saturating_add(2)
+        match &menu.target {
+            Target::Agent { .. } => "Session",
+            Target::Pane { .. } => "Pane",
+            Target::Workspace { .. } => "Workspace",
+            Target::Tab { .. } => "Tab",
+            Target::Desk { .. } => "Desk",
+            Target::UsageAccount { .. } => "Account",
+            Target::UsagePanel { .. } => "Usage",
+        }
     };
-    let height = (items.len() as u16)
-        .saturating_add(footer_rows)
-        .saturating_add(2)
-        .min(screen.height.max(1));
-    let x = menu
-        .x
-        .min(screen.x.saturating_add(screen.width.saturating_sub(width)));
-    let y = menu.y.min(
-        screen
-            .y
-            .saturating_add(screen.height.saturating_sub(height)),
-    );
-    let rect = Rect::new(x, y, width, height);
-    let inner = panel(buffer, rect, palette.surface1, palette.panel_bg)?;
-    let mut rows = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let row_y = inner.y.saturating_add(index as u16);
-        if row_y >= inner.bottom() {
-            break;
-        }
-        let row = Rect::new(inner.x, row_y, inner.width, 1);
-        let highlighted = index == menu.highlighted;
-        let destructive = matches!(
-            item.action,
-            ClientContextMenuAction::Close
-                | ClientContextMenuAction::ClosePane
-                | ClientContextMenuAction::AgentClose
-                | ClientContextMenuAction::RemoveWorktree
-                | ClientContextMenuAction::AgentRemoveWorktree
-                | ClientContextMenuAction::UsageRemoveAccount
-        );
-        let style = if highlighted {
-            Style::default()
-                .fg(panel_contrast_fg(palette))
-                .bg(if destructive {
-                    palette.red
-                } else {
-                    palette.accent
-                })
-                .add_modifier(Modifier::BOLD)
-        } else if destructive {
-            Style::default().fg(palette.red).bg(palette.panel_bg)
-        } else {
-            Style::default().fg(palette.text).bg(palette.panel_bg)
-        };
-        buffer.set_style(row, style);
-        put_text(
-            buffer,
-            row.x,
-            row.y,
-            row.width,
-            &format!(" {}", item.label),
-            style,
-        );
-        rows.push((row, index));
+    let k = &config.keybinds.keybinds;
+    let items = menu.items();
+    let entries = items
+        .iter()
+        .map(|item| MenuRow {
+            label: item.label.as_str(),
+            section: match item.action {
+                Zoom
+                | RenamePane
+                | ClearPaneName
+                | SwapWithFocusedPane
+                | ToggleRightClickPassthrough => "layout",
+                AgentMarkHandled | AgentMoveNow | AgentMoveNext | AgentMoveLater => "priority",
+                AgentMoveToDesk(_) | AgentMoveToNewDesk => "desk",
+                DeskRename | DeskNew | DeskDelete => "desk",
+                Orchestration | AgentStopGoal | AgentSplitSteer if !menu.orchestration => "agents",
+                Back => "back",
+                ClosePane | AgentClose | AgentRemoveWorktree => "close",
+                _ => "",
+            },
+            hint: match item.action {
+                SplitLaunchHarness if config.agent_first_sidebar => "alt+shift+p",
+                AgentSplitSteer => "alt+shift+s",
+                Orchestration => "›",
+                Back => "esc",
+                SplitRight => hint(&k.split_vertical),
+                SplitDown => hint(&k.split_horizontal),
+                RenamePane => hint(&k.rename_pane),
+                Zoom => hint(&k.zoom),
+                ClosePane => hint(&k.close_pane),
+                AgentMarkHandled => "alt+shift+d",
+                AgentMoveLater => "alt+shift+l",
+                AgentMoveNext => "alt+shift+u",
+                _ => "",
+            },
+            danger: matches!(
+                item.action,
+                Close
+                    | ClosePane
+                    | AgentClose
+                    | RemoveWorktree
+                    | AgentRemoveWorktree
+                    | DeskDelete
+                    | UsageRemoveAccount
+            ),
+            badge: false,
+        })
+        .collect::<Vec<_>>();
+    render_menu(
+        buffer,
+        Rect::new(menu.x, menu.y, 0, 0),
+        title,
+        &entries,
+        menu.highlighted,
+        menu.footer_lines(),
+        &config.palette,
+    )
+}
+
+// A launcher opens upwards. A point opens at the pointer. Separators and the
+// approval history never consume an action index or become keyboard targets.
+fn render_menu(
+    b: &mut Buffer,
+    anchor: Rect,
+    title: &str,
+    items: &[MenuRow<'_>],
+    selected: usize,
+    footer: &[String],
+    p: &Palette,
+) -> Option<OverlayRender> {
+    let screen = b.area;
+    if screen.height < 3 || screen.width < 5 {
+        return None;
     }
-    if !footer.is_empty() {
-        let mut row_y = inner.y.saturating_add(items.len() as u16);
-        if row_y < inner.bottom() {
-            let div_style = Style::default()
-                .fg(palette.surface_dim)
-                .bg(palette.panel_bg);
-            let divider = "─".repeat(usize::from(inner.width));
-            put_text(buffer, inner.x, row_y, inner.width, &divider, div_style);
-            row_y = row_y.saturating_add(1);
-        }
-        if row_y < inner.bottom() {
-            let hdr_style = Style::default()
-                .fg(palette.subtext0)
-                .bg(palette.panel_bg)
-                .add_modifier(Modifier::BOLD);
+    let selected = selected.min(items.len().saturating_sub(1));
+    let breaks = items
+        .windows(2)
+        .filter(|pair| pair[0].section != pair[1].section)
+        .count();
+    let group = items.len() + breaks + 2 <= usize::from(screen.height);
+    let count = items.len() + if group { breaks } else { 0 };
+    let mut width = 30;
+    for row in items {
+        let extra = if row.hint.is_empty() {
+            0
+        } else {
+            display_width(row.hint).saturating_add(3)
+        };
+        width = width.max(
+            display_width(row.label)
+                .saturating_add(extra)
+                .saturating_add(6),
+        );
+    }
+    for text in footer {
+        width = width.max(display_width(text).min(44) + 6);
+    }
+    let width = width.min(screen.width);
+    let foot = if footer.is_empty() || count + 4 > usize::from(screen.height) {
+        0
+    } else {
+        footer.len() + 1
+    };
+    let height = (count + foot + 2).min(usize::from(screen.height)) as u16;
+    let (x, y) = if anchor.width == 0 {
+        (anchor.x, anchor.y)
+    } else {
+        (
+            anchor.right().saturating_sub(width),
+            anchor.y.saturating_sub(height),
+        )
+    };
+    let rect = Rect::new(
+        x.clamp(screen.x, screen.right() - width),
+        y.clamp(screen.y, screen.bottom() - height),
+        width,
+        height,
+    );
+    let inner = panel(b, rect, p.overlay0, p.panel_bg)?;
+    let base = Style::default().bg(p.panel_bg);
+    let dim = base.fg(p.subtext0);
+    let bold = base.fg(p.text).add_modifier(Modifier::BOLD);
+    let visible = usize::from(inner.height);
+    let start = (selected + 1).saturating_sub(visible);
+    let caption = if items.len() > visible {
+        format!(" {title}  {}/{} ", selected + 1, items.len())
+    } else {
+        format!(" {title} ")
+    };
+    put_text(b, rect.x + 2, rect.y, width - 3, &caption, bold);
+    let divider = |b: &mut Buffer, y, section: &str| {
+        put_text(
+            b,
+            inner.x,
+            y,
+            inner.width,
+            &"─".repeat(inner.width.into()),
+            base.fg(p.surface1),
+        );
+        if matches!(section, "layout" | "priority" | "preferences") {
             put_text(
-                buffer,
-                inner.x,
-                row_y,
-                inner.width,
-                " Recent approvals",
-                hdr_style,
+                b,
+                inner.x + 1,
+                y,
+                inner.width - 1,
+                &format!(" {section} "),
+                dim,
             );
-            row_y = row_y.saturating_add(1);
         }
-        let info_style = Style::default().fg(palette.subtext0).bg(palette.panel_bg);
-        for line in footer {
-            if row_y >= inner.bottom() {
-                break;
-            }
+    };
+    let mut rows = Vec::new();
+    let mut y = inner.y;
+    for (index, item) in items.iter().enumerate().skip(start).take(visible) {
+        if group && index > 0 && items[index - 1].section != item.section {
+            divider(b, y, item.section);
+            y += 1;
+        }
+        let row = Rect::new(inner.x, y, inner.width, 1);
+        let active = selected == index;
+        let color = if item.danger { p.red } else { p.text };
+        let style = if active {
+            bold.fg(color).bg(p.selection_bg)
+        } else {
+            base.fg(color)
+        };
+        b.set_style(row, style);
+        if active || item.badge {
             put_text(
-                buffer,
-                inner.x,
-                row_y,
-                inner.width,
-                &format!(" {line}"),
-                info_style,
+                b,
+                row.x,
+                y,
+                1,
+                if item.badge { "●" } else { "▏" },
+                style.fg(if item.danger { p.red } else { p.accent }),
             );
-            row_y = row_y.saturating_add(1);
+        }
+        let available = row.width.saturating_sub(3);
+        put_text(b, row.x + 2, y, available, item.label, style);
+        let key_width = display_width(item.hint);
+        if available
+            >= display_width(item.label)
+                .saturating_add(key_width)
+                .saturating_add(2)
+        {
+            put_text(
+                b,
+                row.right() - 1 - key_width,
+                y,
+                key_width,
+                item.hint,
+                if active {
+                    style.fg(p.overlay1).remove_modifier(Modifier::BOLD)
+                } else {
+                    dim
+                },
+            );
+        }
+        rows.push((row, index));
+        y += 1;
+    }
+    if foot > 0 {
+        divider(b, y, "recent approvals");
+        for (line, y) in footer.iter().zip(y + 1..inner.bottom()) {
+            put_text(b, inner.x + 2, y, inner.width.saturating_sub(3), line, dim);
         }
     }
     Some(OverlayRender {
@@ -305,7 +397,7 @@ pub(crate) fn render_context_menu(
     })
 }
 
-fn panel(
+pub(in crate::client::shell) fn panel(
     b: &mut Buffer,
     a: Rect,
     c: ratatui::style::Color,
@@ -798,6 +890,7 @@ fn render_navigator_overlay(
     n: &ClientNavigatorOverlay,
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
+    triage: &super::triage::TriageState,
     p: &Palette,
 ) -> Option<OverlayRender> {
     let a = b.area;
@@ -822,7 +915,12 @@ fn render_navigator_overlay(
         " Go to ",
         Style::default().fg(p.accent).bg(p.panel_bg),
     );
-    let rows = super::aggregate_navigation::navigator_rows(endpoints, active_endpoint_id, n);
+    let rows = super::aggregate_navigation::navigator_rows_in_desk(
+        endpoints,
+        active_endpoint_id,
+        n,
+        triage,
+    );
     let search = if n.search_focused {
         " / ".to_owned()
     } else if let Some(f) = n.filter {
@@ -1142,126 +1240,135 @@ fn render_navigator_overlay(
     })
 }
 
-fn help_lines(
-    keybinds: &LiveKeybindConfig,
-    query: &str,
-    palette: &Palette,
-) -> Vec<(usize, ratatui::text::Line<'static>)> {
+fn help_lines(config: &ClientShellConfig, query: &str) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::{Line, Span};
     use std::borrow::Cow;
 
-    let mut all_groups = crate::input::keybind_help_groups(&keybinds.keybinds, &keybinds.prefix);
-    all_groups.extend([
-        (
-            "nucleon · quick glance",
+    let palette = &config.palette;
+    let keys = &config.keybinds;
+    let k = &keys.keybinds;
+    let mut groups = crate::input::keybind_help_groups(k, &keys.prefix);
+    if config.agent_first_sidebar {
+        groups.insert(
+            0,
+            (
+                "Start here",
+                vec![
+                    (session_hint(keys).to_owned(), Cow::Borrowed("New session")),
+                    (
+                        "alt+shift+p".into(),
+                        Cow::Borrowed("New pane · shell or agent"),
+                    ),
+                    (
+                        "right-click session".into(),
+                        Cow::Borrowed("Add a pane, rename, pin a note or set priority"),
+                    ),
+                    (
+                        "right-click pane".into(),
+                        Cow::Borrowed("Split, zoom or open Orchestration"),
+                    ),
+                    (
+                        hint(&k.split_vertical).to_owned(),
+                        Cow::Borrowed("Split right · shell"),
+                    ),
+                    (
+                        hint(&k.split_horizontal).to_owned(),
+                        Cow::Borrowed("Split down · shell"),
+                    ),
+                    (
+                        "alt+shift+s".into(),
+                        Cow::Borrowed("Split & steer · pair two agents"),
+                    ),
+                    ("alt+q".into(), Cow::Borrowed("Quick ask")),
+                ],
+            ),
+        );
+        groups.insert(
+            2,
+            (
+                "Sessions & panes",
+                vec![
+                    ("prefix+m".into(), Cow::Borrowed("Open main menu")),
+                    ("prefix+t".into(), Cow::Borrowed("Session menu")),
+                    ("prefix+.".into(), Cow::Borrowed("Pane menu")),
+                    (
+                        "Orchestration ›".into(),
+                        Cow::Borrowed("Set or clear the orchestrator, spawn a worker"),
+                    ),
+                    (
+                        "alt+j".into(),
+                        Cow::Borrowed("Next needs me or done · repeat to return"),
+                    ),
+                    ("alt+shift+d".into(), Cow::Borrowed("Mark handled")),
+                    ("alt+shift+l".into(), Cow::Borrowed("Move to Later")),
+                    ("alt+shift+u".into(), Cow::Borrowed("Move to Next")),
+                    (
+                        "ctrl+1..9".into(),
+                        Cow::Borrowed("Switch desk (Cmd+1..9 in Ghostty)"),
+                    ),
+                    (
+                        "alt+[ / alt+]".into(),
+                        Cow::Borrowed("Previous / next desk"),
+                    ),
+                    (
+                        "right-click desk".into(),
+                        Cow::Borrowed("Rename, create or delete desk"),
+                    ),
+                    ("click usage".into(), Cow::Borrowed("Open telemetry")),
+                    (
+                        "right-click usage".into(),
+                        Cow::Borrowed("Edit, add or restore accounts"),
+                    ),
+                ],
+            ),
+        );
+        groups.push((
+            "Terminal commands",
             vec![
-                (
-                    "⌥Q / prefix+/ / ✦ ask".into(),
-                    Cow::Borrowed("Quick Ask (Codex Fast · Tab → DeepSeek Flash)"),
-                ),
-                (
-                    "⌥⇧S / prefix+S".into(),
-                    Cow::Borrowed("Split & Steer / Launch Harness picker"),
-                ),
-                (
-                    "⌘J / ⌥J".into(),
-                    Cow::Borrowed("next needs-me / done (press again to bounce back)"),
-                ),
-                (
-                    "⌘⇧D / ⌘⇧L / ⌘⇧U".into(),
-                    Cow::Borrowed("mark handled · move to Later · move to Next"),
-                ),
-                (
-                    "⌘N / ⌥N".into(),
-                    Cow::Borrowed("new session · machine + harness picker"),
-                ),
-                (
-                    "⌘U / ⌥U / click usage".into(),
-                    Cow::Borrowed("fullscreen Braille telemetry dashboard"),
-                ),
-                (
-                    "right-click usage row".into(),
-                    Cow::Borrowed("edit / hide stale account / add / restore"),
-                ),
-                (
-                    "right-click session".into(),
-                    Cow::Borrowed("Set Orchestrator · Spawn worker · note · rename"),
-                ),
-            ],
-        ),
-        (
-            "nucleon · harnesses & commands",
-            vec![
-                (
-                    "opencode / agy / codex".into(),
-                    Cow::Borrowed("OpenCode · Antigravity · Codex CLI harnesses"),
-                ),
                 (
                     "nucleon pane siblings".into(),
-                    Cow::Borrowed("list adjacent panes in this split tab (--json)"),
+                    Cow::Borrowed("List panes in this tab"),
                 ),
                 (
                     "nucleon agent steer <id>".into(),
-                    Cow::Borrowed("prompt sibling agent, wait & read latest output"),
+                    Cow::Borrowed("Send a prompt to a sibling agent"),
                 ),
                 (
                     "nucleon-mcp --install-all".into(),
-                    Cow::Borrowed("wire MCP + live sibling hooks across all CLIs"),
+                    Cow::Borrowed("Set up agent integrations"),
                 ),
             ],
-        ),
-    ]);
-
-    let groups = crate::input::filter_keybind_help_groups(all_groups, query);
-    let key_width = groups
-        .iter()
-        .flat_map(|(_, entries)| entries.iter().map(|(key, _)| key.chars().count()))
-        .max()
-        .unwrap_or(8);
+        ));
+    }
+    let groups = crate::input::filter_keybind_help_groups(groups, query);
     if groups.is_empty() {
-        let message = " no matching keybinds";
-        return vec![(
-            message.chars().count(),
-            Line::from(Span::styled(
-                message,
-                Style::default().fg(palette.overlay1).bg(palette.panel_bg),
-            )),
-        )];
+        return vec![Line::from(Span::styled(
+            " no matching keybinds",
+            Style::default().fg(palette.overlay1).bg(palette.panel_bg),
+        ))];
     }
 
     let mut lines = Vec::new();
+    let base = Style::default().bg(palette.panel_bg);
     for (group, entries) in groups {
-        lines.push((
-            group.len() + 1,
-            Line::from(Span::styled(
-                format!(" {group}"),
-                Style::default()
-                    .fg(palette.accent)
-                    .bg(palette.panel_bg)
-                    .add_modifier(Modifier::BOLD),
-            )),
-        ));
+        let key_width = entries
+            .iter()
+            .map(|(key, _)| display_width(key))
+            .max()
+            .unwrap_or(0)
+            .clamp(19, 26);
+        lines.push(Line::from(Span::styled(
+            format!(" {group}"),
+            base.fg(palette.subtext0).add_modifier(Modifier::BOLD),
+        )));
         for (key, label) in entries {
-            let padded_key = format!(" {key:<key_width$} ");
-            let width = padded_key.chars().count() + label.chars().count();
-            lines.push((
-                width,
-                Line::from(vec![
-                    Span::styled(
-                        padded_key,
-                        Style::default()
-                            .fg(palette.mauve)
-                            .bg(palette.panel_bg)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        label.into_owned(),
-                        Style::default().fg(palette.text).bg(palette.panel_bg),
-                    ),
-                ]),
-            ));
+            let pad = " ".repeat(usize::from(key_width.saturating_sub(display_width(&key))) + 2);
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {key}{pad}"), base.fg(palette.accent)),
+                Span::styled(label.into_owned(), base.fg(palette.text)),
+            ]));
         }
-        lines.push((0, Line::raw("")));
+        lines.push(Line::raw(""));
     }
     lines
 }
@@ -1269,13 +1376,12 @@ fn help_lines(
 fn render_help_overlay(
     b: &mut Buffer,
     h: &ClientHelpOverlay,
-    k: &LiveKeybindConfig,
-    p: &Palette,
+    config: &ClientShellConfig,
 ) -> Option<OverlayRender> {
     use ratatui::widgets::{Paragraph, Widget, Wrap};
-
-    let q = popup(b.area, 76, 22)?;
-    let i = panel(b, q, p.accent, p.panel_bg)?;
+    let p = &config.palette;
+    let q = popup(b.area, 80, 28)?;
+    let i = panel(b, q, p.overlay0, p.panel_bg)?;
     if i.width < 20 || i.height < 6 {
         return None;
     }
@@ -1283,8 +1389,8 @@ fn render_help_overlay(
         b,
         i.x,
         i.y,
-        i.width,
-        "keybinds",
+        i.width - 13,
+        " Help & shortcuts",
         Style::default()
             .fg(p.text)
             .bg(p.panel_bg)
@@ -1300,8 +1406,8 @@ fn render_help_overlay(
             " esc close "
         },
         Style::default()
-            .fg(contrast(p))
-            .bg(p.accent)
+            .fg(p.subtext0)
+            .bg(p.panel_bg)
             .add_modifier(Modifier::BOLD),
     );
     let sy = i.y + 1;
@@ -1313,7 +1419,7 @@ fn render_help_overlay(
         &if h.search_focused {
             " / ".to_owned()
         } else {
-            " / press / to filter by command or shortcut".to_owned()
+            " /  Search actions and shortcuts".to_owned()
         },
         Style::default()
             .fg(if h.search_focused { p.text } else { p.overlay0 })
@@ -1331,22 +1437,15 @@ fn render_help_overlay(
     };
 
     let body = Rect::new(i.x, i.y + 3, i.width, i.height.saturating_sub(5));
-    let lines = help_lines(k, &h.query, p);
+    let paragraph = Paragraph::new(help_lines(config, &h.query)).wrap(Wrap { trim: false });
     let viewport_rows = usize::from(body.height.max(1));
-    let wrapped_rows = |width: u16| {
-        let width = usize::from(width.max(1));
-        lines
-            .iter()
-            .map(|(line_width, _)| line_width.max(&1).div_ceil(width))
-            .sum::<usize>()
-    };
-    let needs_scrollbar = wrapped_rows(body.width) > viewport_rows;
+    let needs_scrollbar = paragraph.line_count(body.width) > viewport_rows;
     let text_area = if needs_scrollbar {
         Rect::new(body.x, body.y, body.width.saturating_sub(1), body.height)
     } else {
         body
     };
-    let total_rows = wrapped_rows(text_area.width);
+    let total_rows = paragraph.line_count(text_area.width);
     let max_scroll = total_rows.saturating_sub(viewport_rows);
     let scroll = h.scroll.min(max_scroll);
     let metrics = crate::pane::ScrollMetrics {
@@ -1361,9 +1460,7 @@ fn render_help_overlay(
         body.height,
     ));
     Widget::render(
-        Paragraph::new(lines.into_iter().map(|(_, line)| line).collect::<Vec<_>>())
-            .wrap(Wrap { trim: false })
-            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+        paragraph.scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
         text_area,
         b,
     );
@@ -1388,9 +1485,9 @@ fn render_help_overlay(
         i.bottom() - 1,
         i.width,
         if h.search_focused {
-            " edit ←→/home/end · kill ^u/^k · yank ^y · scroll ↑↓ · back esc"
+            " ↑↓ scroll    esc clear filter    enter close"
         } else {
-            " search / · scroll j/k/↑↓/pgup/pgdn · close esc/enter"
+            " ↑↓ scroll    / search    esc close"
         },
         Style::default().fg(p.overlay0).bg(p.panel_bg),
     );

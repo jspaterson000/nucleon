@@ -126,6 +126,8 @@ pub(super) struct ShellHitMap {
     pub(super) agent_max_scroll: usize,
     pub(super) agent_sort_toggle: Rect,
     pub(super) later_toggle: Rect,
+    pub(super) desk_tabs: Vec<(Rect, String)>,
+    pub(super) new_desk_button: Rect,
     pub(super) usage_panel: Rect,
     pub(super) usage_rows: Vec<(Rect, usize)>,
     pub(super) sidebar_divider: Rect,
@@ -134,6 +136,7 @@ pub(super) struct ShellHitMap {
     pub(super) quick_ask_button: Rect,
     pub(super) help_button: Rect,
     pub(super) new_workspace: Rect,
+    pub(super) new_pane: Rect,
     pub(super) new_tab: Rect,
     pub(super) tab_scroll_left: Rect,
     pub(super) tab_scroll_right: Rect,
@@ -363,6 +366,12 @@ pub(super) enum ClientRenameTarget {
         triage_key: String,
         fallback_key: String,
     },
+    NewDesk {
+        move_session: Option<(ClientEndpointId, String)>,
+    },
+    RenameDesk {
+        desk_id: String,
+    },
 }
 
 #[derive(Debug)]
@@ -571,6 +580,8 @@ pub(super) enum ClientContextMenuAction {
     SplitRight,
     SplitDown,
     SplitLaunchHarness,
+    Orchestration,
+    Back,
     Zoom,
     ToggleRightClickPassthrough,
     ClosePane,
@@ -590,7 +601,12 @@ pub(super) enum ClientContextMenuAction {
     AgentMoveNow,
     AgentMoveNext,
     AgentMoveLater,
+    AgentMoveToDesk(usize),
+    AgentMoveToNewDesk,
     AgentClose,
+    DeskRename,
+    DeskNew,
+    DeskDelete,
     UsageEditAccount,
     UsageRemoveAccount,
     UsageAddAccount,
@@ -640,6 +656,11 @@ pub(super) enum ClientContextMenuTarget {
         tab_id: String,
         workspace_id: String,
     },
+    Desk {
+        desk_id: String,
+        can_add: bool,
+        can_delete: bool,
+    },
     Pane {
         pane_id: String,
         workspace_id: String,
@@ -667,11 +688,14 @@ pub(super) enum ClientContextMenuTarget {
         can_be_boss: bool,
         has_active_goal: bool,
         recent_approvals: Vec<String>,
+        other_desks: Vec<(usize, String)>,
+        can_add_desk: bool,
     },
 }
 
 #[derive(Debug)]
 pub(super) struct ClientContextMenuOverlay {
+    pub(super) orchestration: bool,
     pub(super) target: ClientContextMenuTarget,
     pub(super) x: u16,
     pub(super) y: u16,
@@ -679,7 +703,7 @@ pub(super) struct ClientContextMenuOverlay {
 }
 
 pub(super) struct ClientContextMenuItem {
-    pub(super) label: &'static str,
+    pub(super) label: String,
     pub(super) action: ClientContextMenuAction,
 }
 
@@ -1035,6 +1059,10 @@ pub(crate) struct ClientShellState {
     pub(super) hovered_agent_note: Option<(ClientEndpointId, String)>,
     /// Sidebar machine row currently under the pointer (subtle hover highlight).
     pub(super) hovered_machine: Option<ClientEndpointId>,
+    /// Desk pill currently under the pointer.
+    pub(super) hovered_desk: Option<String>,
+    /// New-desk button currently under the pointer.
+    pub(super) hovered_new_desk: bool,
     /// Current animation frame for active `working` / `testing` session spinners.
     pub(super) spinner_frame: usize,
     pub(super) next_spinner_tick: Option<std::time::Instant>,
@@ -1230,6 +1258,8 @@ impl ClientShellState {
             hovered_agent: None,
             hovered_agent_note: None,
             hovered_machine: None,
+            hovered_desk: None,
+            hovered_new_desk: false,
             spinner_frame: 0,
             next_spinner_tick: None,
             tab_scroll: 0,
@@ -1765,6 +1795,20 @@ impl ClientShellState {
             }
         }
         self.snapshot = Some(snapshot);
+        if self.config.agent_first_sidebar {
+            let record = self.snapshot.as_deref().and_then(|snapshot| {
+                let focused = snapshot.focused_pane_id.clone()?;
+                let desk_id = self
+                    .triage
+                    .desk_for_tab(&self.active_endpoint_id, snapshot, &focused, true)
+                    .to_owned();
+                (desk_id == self.triage.active_desk_id()).then_some((desk_id, focused))
+            });
+            if let Some((desk_id, focused)) = record {
+                let endpoint = self.active_endpoint_id.clone();
+                self.triage.record_desk_focus(&desk_id, &endpoint, &focused);
+            }
+        }
         self.reconcile_pending_workspace_highlight();
         let pending_surface = self.pending_pane_surface.take();
         if let Some(surface) = pending_surface {

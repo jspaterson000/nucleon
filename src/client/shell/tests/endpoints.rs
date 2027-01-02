@@ -2881,8 +2881,15 @@ fn agents_lead_sidebar_and_machine_hits_follow_visual_order() {
         .iter()
         .all(|hit| hit.rect.y >= machines as u16));
     // One line per machine, named (the machines box dropped its OS glyphs).
-    assert!(rows.iter().skip(machines).any(|row| row.contains("Mac")));
-    assert!(rows.iter().skip(machines).any(|row| row.contains("Workstation")));
+    let local_name = super::super::endpoint_sidebar::machine_name(&state.endpoints[0]);
+    assert!(rows
+        .iter()
+        .skip(machines)
+        .any(|row| row.contains(&local_name)));
+    assert!(rows
+        .iter()
+        .skip(machines)
+        .any(|row| row.contains("Workstation")));
 }
 
 #[test]

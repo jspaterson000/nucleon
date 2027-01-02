@@ -1430,11 +1430,9 @@ mod tests {
             "deepseek added: {}",
             lines[2]
         );
-        assert!(
-            lines
-                .iter()
-                .all(|l| !l.contains("91%") && !l.contains("40%"))
-        );
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("91%") && !l.contains("40%")));
 
         // Hiding the remaining rows still keeps a discoverable header + hint row.
         usage.accounts.hide("codex");

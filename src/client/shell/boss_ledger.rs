@@ -25,7 +25,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::api::schema::AgentStatus;
 use crate::app::state::Palette;
 use crate::protocol::{
-    ClientShellAgent, ClientShellSnapshot, FrameData, color_to_u32, modifier_to_u16,
+    color_to_u32, modifier_to_u16, ClientShellAgent, ClientShellSnapshot, FrameData,
 };
 
 use super::state::ClientShellState;
@@ -1538,6 +1538,16 @@ mod tests {
             else {
                 panic!("pane menu did not open");
             };
+            let roles = menu
+                .items()
+                .iter()
+                .position(|item| item.action == Action::Orchestration)
+                .expect("role controls");
+            shell.activate_context_menu_item(roles, &mut Default::default());
+            let Some(super::super::state::ClientShellOverlay::ContextMenu(menu)) = &shell.overlay
+            else {
+                panic!("orchestration menu did not open");
+            };
             let index = menu
                 .items()
                 .iter()
@@ -1698,11 +1708,9 @@ mod tests {
             .set_boss_from_split_steer("t1", "w1:p1", "w1:p2", &live, Some(&snap))
             .unwrap();
         // Second split-steer attempt while w1:p1 is alive MUST fail
-        assert!(
-            cache
-                .set_boss_from_split_steer("t1", "w1:p2", "w1:p1", &live, Some(&snap))
-                .is_err()
-        );
+        assert!(cache
+            .set_boss_from_split_steer("t1", "w1:p2", "w1:p1", &live, Some(&snap))
+            .is_err());
         // Sidebar user menu CAN move boss to w1:p2
         let moved_from = cache.set_boss_by_user("t1", "w1:p2", Some(&snap));
         assert_eq!(moved_from.as_deref(), Some("w1:p1"));

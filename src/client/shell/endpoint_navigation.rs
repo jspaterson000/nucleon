@@ -120,8 +120,7 @@ impl ClientShellState {
             ClientEndpointFocusTarget::Pane(pane_id),
             outcome,
         ) {
-            self.pending_agent_focus =
-                Some((endpoint_id, lead_pane_id, std::time::Instant::now()));
+            self.pending_agent_focus = Some((endpoint_id, lead_pane_id, std::time::Instant::now()));
             outcome.repaint = true;
         }
         true
@@ -138,7 +137,11 @@ impl ClientShellState {
 
     /// The pane to focus when you click a split session's row: a pane that needs
     /// you or has just finished, else the pane you were in, else the lead.
-    pub(super) fn session_click_target(&self, endpoint_id: &ClientEndpointId, lead: String) -> String {
+    pub(super) fn session_click_target(
+        &self,
+        endpoint_id: &ClientEndpointId,
+        lead: String,
+    ) -> String {
         use crate::api::schema::AgentStatus;
         let Some(snapshot) = self
             .endpoints
@@ -299,8 +302,7 @@ impl ClientShellState {
                 self.triage.clear_nav_order_freeze();
             }
             let target = &agents[next];
-            let focus_pane =
-                self.session_click_target(&target.endpoint_id, target.pane_id.clone());
+            let focus_pane = self.session_click_target(&target.endpoint_id, target.pane_id.clone());
             if self.focus_or_activate(
                 target.endpoint_id.clone(),
                 ClientEndpointFocusTarget::Pane(focus_pane),

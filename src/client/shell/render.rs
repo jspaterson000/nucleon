@@ -8,9 +8,11 @@ pub(in crate::client::shell) mod sidebar;
 mod tabs;
 
 pub(super) use super::agent_sidebar::{ordered_agent_pane_ids, render_agent_panel};
+#[cfg(test)]
 pub(super) use super::aggregate_navigation::navigator_rows as client_navigator_rows;
+pub(super) use super::aggregate_navigation::navigator_rows_in_desk as client_navigator_rows_in_desk;
 pub(super) use overlays::{
-    OverlayRender, render_client_overlay, render_context_menu, render_global_menu,
+    panel, render_client_overlay, render_context_menu, render_global_menu, OverlayRender,
 };
 pub(super) use sidebar::{render_collapsed_sidebar, render_sidebar, workspace_entries};
 pub(super) use tabs::{render_tab_bar, tab_bar_status_width};
@@ -37,9 +39,9 @@ pub(super) fn render_mode_bar(
     copy_mode: Option<&ClientCopyModeState>,
     endpoint_error: Option<&str>,
     update_available: bool,
-    keybinds: &LiveKeybindConfig,
-    palette: &Palette,
+    config: &ClientShellConfig,
 ) -> Option<Rect> {
+    let (keybinds, palette) = (&config.keybinds, &config.palette);
     if (mode == ClientShellMode::Terminal && endpoint_error.is_none()) || pane_area.is_empty() {
         return None;
     }
@@ -85,6 +87,23 @@ pub(super) fn render_mode_bar(
         ]);
     } else {
         match mode {
+            ClientShellMode::Prefix if config.agent_first_sidebar => {
+                segments.extend([
+                    (" PREFIX ".to_owned(), mode_style),
+                    ("  m".to_owned(), key),
+                    (" menu   ".to_owned(), base),
+                    ("t".to_owned(), key),
+                    (" session   ".to_owned(), base),
+                    (".".to_owned(), key),
+                    (" pane   ".to_owned(), base),
+                    (prefix_rhs(&keybinds.keybinds.help), key),
+                    (" help   ".to_owned(), base),
+                    ("esc".to_owned(), key),
+                    (" cancel   ".to_owned(), base),
+                    (prefix, key),
+                    (" send prefix".to_owned(), base),
+                ]);
+            }
             ClientShellMode::Prefix => {
                 segments.extend([
                     (" PREFIX ".to_owned(), mode_style),
@@ -263,6 +282,8 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) hovered_agent_note: Option<&'a (ClientEndpointId, String)>,
     pub(super) pending_agent_focus: Option<(&'a ClientEndpointId, &'a str)>,
     pub(super) hovered_machine: Option<&'a ClientEndpointId>,
+    pub(super) hovered_desk: Option<&'a str>,
+    pub(super) hovered_new_desk: bool,
     pub(super) spinner_frame: usize,
 }
 
@@ -312,6 +333,7 @@ pub(super) fn render_shell(
                 state.triage,
                 state.usage,
                 state.hovered_agent.map(|(_, p)| p.as_str()),
+                state.hovered_desk,
                 state
                     .selected_workspace_id
                     .map(|target| target.workspace_id.as_str()),
@@ -349,6 +371,8 @@ pub(super) fn render_shell(
         hits.agent_sort_toggle = Rect::default();
         hits.later_toggle = Rect::default();
         hits.new_workspace = Rect::default();
+        hits.desk_tabs.clear();
+        hits.new_desk_button = Rect::default();
         hits.machines.clear();
         hits.workspaces.clear();
         hits.agents.clear();

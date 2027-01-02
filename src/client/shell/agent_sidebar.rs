@@ -441,12 +441,38 @@ pub(super) fn render_agent_panel_header(
         } else {
             None
         };
+        let badge_width = badge
+            .as_ref()
+            .map_or(0, |(text, _)| display_width(text) as u16);
+        let mut edge = area.right();
+        if config.mouse_capture && area.width >= 23 + badge_width {
+            edge -= 9;
+            hits.new_pane = Rect::new(edge, area.y, 8, 1);
+            put_text(
+                buffer,
+                edge,
+                area.y,
+                8,
+                " + pane ",
+                Style::default().fg(config.palette.accent),
+            );
+        }
+        if config.mouse_capture && badge.is_none() && area.width >= 45 {
+            put_text(
+                buffer,
+                edge - 22,
+                area.y,
+                21,
+                " right-click actions ",
+                Style::default().fg(config.palette.overlay0),
+            );
+        }
         if let Some((text, color)) = badge {
             let w = display_width(&text).min(area.width.saturating_sub(13) as usize) as u16;
             if w > 0 && area.width > w + 12 {
                 put_text(
                     buffer,
-                    area.right().saturating_sub(w + 1),
+                    edge.saturating_sub(w + 1),
                     area.y,
                     w,
                     &text,
@@ -562,8 +588,24 @@ pub(super) fn render_triaged_agent_list<T>(
                     .fg(config.palette.overlay0)
                     .add_modifier(Modifier::DIM),
             );
-        } else if config.agent_first_sidebar && body.height >= 6 && body.width >= 20 {
-            render_empty_sessions_guide(buffer, body, &config.palette);
+        } else if config.agent_first_sidebar && body.height >= 2 && body.width >= 10 {
+            let desk_name = triage.active_desk().name.as_str();
+            put_text(
+                buffer,
+                body.x,
+                body.y,
+                body.width,
+                &format!(" No sessions in {desk_name}"),
+                Style::default().fg(config.palette.subtext0),
+            );
+            put_text(
+                buffer,
+                body.x,
+                body.y.saturating_add(1),
+                body.width,
+                " + new  ⌘N",
+                Style::default().fg(config.palette.overlay0),
+            );
         }
         return;
     }
@@ -739,50 +781,6 @@ pub(super) fn triaged_reveal_metrics<T>(
     Some((heights, gaps, target))
 }
 
-fn render_empty_sessions_guide(buffer: &mut Buffer, body: Rect, palette: &Palette) {
-    let muted = Style::default().fg(palette.overlay0);
-    let dim = Style::default().fg(palette.subtext0);
-    let key_style = Style::default().fg(palette.surface1);
-    let new_key = if cfg!(target_os = "macos") {
-        "⌘N"
-    } else {
-        "⌥N"
-    };
-    put_text(
-        buffer,
-        body.x + 2,
-        body.y,
-        body.width.saturating_sub(3),
-        "No active sessions",
-        dim,
-    );
-    let rows = [
-        ("+ new session", new_key),
-        ("✦ quick ask", "⌥Q"),
-        ("⇄ split & steer", "⌥⇧S"),
-        ("? shortcuts", "?"),
-    ];
-    for (idx, (label, key)) in rows.iter().enumerate() {
-        let y = body.y.saturating_add(2 + idx as u16);
-        if y >= body.bottom() {
-            break;
-        }
-        let kw = display_width(key) as u16;
-        let max_label = body.width.saturating_sub(kw + 5);
-        put_text(buffer, body.x + 2, y, max_label, label, muted);
-        if body.width > kw + 4 {
-            put_text(
-                buffer,
-                body.right().saturating_sub(kw + 2),
-                y,
-                kw,
-                key,
-                key_style,
-            );
-        }
-    }
-}
-
 fn render_lane_header(
     buffer: &mut Buffer,
     rect: Rect,
@@ -840,6 +838,7 @@ pub(super) fn agent_rows(
                         agent,
                         super::tab_sessions::any_focused(snapshot, pane_id, merge),
                     )
+                    && (!merge || triage.matches_active_desk(endpoint_id, agent))
             })
         })
         .filter_map(|pane_id| session_row(snapshot, &pane_id, config, machine, endpoint_id, triage))

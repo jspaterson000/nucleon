@@ -1397,6 +1397,14 @@ impl ClientShellState {
                 .find(|(rect, _)| super::contains(*rect, point))
                 .copied();
             match mouse.kind {
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    self.move_global_menu_selection(if mouse.kind == MouseEventKind::ScrollUp {
+                        -1
+                    } else {
+                        1
+                    });
+                    outcome.repaint = true;
+                }
                 MouseEventKind::Moved => {
                     if let (Some((_, index)), Some(ClientShellOverlay::GlobalMenu(menu))) =
                         (row_hit, self.overlay.as_mut())
@@ -1433,6 +1441,14 @@ impl ClientShellState {
                 .find(|(rect, _)| super::contains(*rect, point))
                 .copied();
             match mouse.kind {
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    self.move_context_menu_selection(if mouse.kind == MouseEventKind::ScrollUp {
+                        -1
+                    } else {
+                        1
+                    });
+                    outcome.repaint = true;
+                }
                 MouseEventKind::Moved => {
                     if let (Some((_, index)), Some(ClientShellOverlay::ContextMenu(menu))) =
                         (row_hit, self.overlay.as_mut())
@@ -1786,6 +1802,13 @@ impl ClientShellState {
                             self.overlay = None;
                         }
                         outcome.repaint = true;
+                    } else if super::contains(self.hits.help_popup, point)
+                        && point.1 == self.hits.help_popup.y + 2
+                    {
+                        if let Some(ClientShellOverlay::Help(help)) = self.overlay.as_mut() {
+                            help.search_focused = true;
+                            outcome.repaint = true;
+                        }
                     } else if !super::contains(self.hits.help_popup, point) {
                         self.overlay = None;
                         outcome.repaint = true;
@@ -1989,6 +2012,17 @@ impl ClientShellState {
                 if !self.config.mouse_capture {
                     return;
                 }
+                if let Some(desk_id) = self
+                    .hits
+                    .desk_tabs
+                    .iter()
+                    .find(|(rect, _)| super::contains(*rect, point))
+                    .map(|(_, desk_id)| desk_id.clone())
+                {
+                    self.open_desk_context_menu(desk_id, mouse.column, mouse.row);
+                    outcome.repaint = true;
+                    return;
+                }
                 if !self.sidebar_collapsed {
                     if let Some((_, row_idx)) = self
                         .hits
@@ -2144,6 +2178,30 @@ impl ClientShellState {
                     self.persist_chrome_preferences(outcome);
                     return;
                 }
+                if let Some(desk_id) = self
+                    .hits
+                    .desk_tabs
+                    .iter()
+                    .find(|(rect, _)| super::contains(*rect, point))
+                    .map(|(_, desk_id)| desk_id.clone())
+                {
+                    if self.sidebar_collapsed && self.config.agent_first_sidebar {
+                        if self.triage.desks().len() > 1 {
+                            self.cycle_desk(1, outcome);
+                        } else {
+                            self.open_new_desk_overlay();
+                            outcome.repaint = true;
+                        }
+                    } else {
+                        self.switch_to_desk_id(&desk_id, outcome);
+                    }
+                    return;
+                }
+                if super::contains(self.hits.new_desk_button, point) {
+                    self.open_new_desk_overlay();
+                    outcome.repaint = true;
+                    return;
+                }
                 if super::contains(self.hits.sidebar_divider, point) {
                     let now = std::time::Instant::now();
                     let double_click = self.last_sidebar_divider_click.is_some_and(|last| {
@@ -2263,6 +2321,11 @@ impl ClientShellState {
                     outcome.repaint = true;
                     return;
                 }
+                if super::contains(self.hits.new_pane, point) {
+                    self.open_split_picker(None, false);
+                    outcome.repaint = true;
+                    return;
+                }
                 if super::contains(self.hits.help_button, point) {
                     self.overlay = Some(ClientShellOverlay::Help(ClientHelpOverlay {
                         query: TextEditor::default(),
@@ -2278,30 +2341,7 @@ impl ClientShellState {
                     return;
                 }
                 if super::contains(self.hits.new_workspace, point) {
-                    // "+ new shell" runs the same picker as Option+N (herdr-launch / nucleon-launch).
-                    let picker = self
-                        .config
-                        .keybinds
-                        .keybinds
-                        .custom_commands
-                        .iter()
-                        .find(|c| {
-                            c.command.contains("herdr-launch")
-                                || c.command.contains("nucleon-launch")
-                                || c.command.contains("nucleonic-launch")
-                                || c.label.to_ascii_lowercase().contains("alt+n")
-                        })
-                        .cloned()
-                        .filter(|_| self.config.agent_first_sidebar);
-                    self.record_binding(
-                        match picker {
-                            Some(command) => crate::input::KeybindMatch::Command(command),
-                            None => crate::input::KeybindMatch::Action(
-                                crate::input::KeybindAction::NewWorkspace,
-                            ),
-                        },
-                        outcome,
-                    );
+                    self.new_session(outcome);
                     return;
                 }
                 if super::contains(self.hits.new_tab, point) {
@@ -2593,6 +2633,21 @@ impl ClientShellState {
                     .map(|hit| hit.endpoint_id.clone());
                 if self.hovered_machine != next_machine {
                     self.hovered_machine = next_machine;
+                    outcome.repaint = true;
+                }
+                let next_desk = self
+                    .hits
+                    .desk_tabs
+                    .iter()
+                    .find(|(rect, _)| super::contains(*rect, point))
+                    .map(|(_, desk_id)| desk_id.clone());
+                if self.hovered_desk != next_desk {
+                    self.hovered_desk = next_desk;
+                    outcome.repaint = true;
+                }
+                let next_new_desk = super::contains(self.hits.new_desk_button, point);
+                if self.hovered_new_desk != next_new_desk {
+                    self.hovered_new_desk = next_new_desk;
                     outcome.repaint = true;
                 }
                 if let Some(hit) = self

@@ -8,6 +8,7 @@ while showing live CPU / free-memory metrics from $NUCLEON_HOST_METRICS_DIR (def
 On-demand / auto-sleeping cloud workers configured in ~/.config/nucleon/wakeable.json
 appear even when disabled in Herdr while sleeping, and wake automatically on selection.
 """
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -97,7 +98,11 @@ def load_wakeable():
                 lbl = str(item['label']).strip().lower()
                 cmd = item.get('wake_command')
                 if isinstance(cmd, list) and cmd:
-                    out[lbl] = [os.path.expanduser(str(x)) for x in cmd]
+                    if not out.get(lbl):
+                        out[lbl] = [os.path.expanduser(str(x)) for x in cmd]
+                elif rel == '.config/herdr/devbox.json' and (Path.home() / '.local/bin/devbox').is_file():
+                    if not out.get(lbl):
+                        out[lbl] = [str(Path.home() / '.local/bin/devbox'), 'wake']
                 else:
                     out.setdefault(lbl, None)
     return out
@@ -116,7 +121,7 @@ def detect_repo_name(path):
     return None
 
 
-def remote_target_dir(machine, repo_name):
+def remote_target(machine, repo_name, show_apps):
     """Resolve ~/<DEV_ROOT>/<repo> on the remote host if it exists, otherwise $HOME."""
     ssh_target = str(machine.get('target') or '').strip()
     if not ssh_target or ssh_target.startswith('-'):
@@ -126,11 +131,17 @@ def remote_target_dir(machine, repo_name):
                f'printf %s "$HOME/{DEV_ROOT}/{repo_name}"; else printf %s "$HOME"; fi')
     else:
         cmd = 'printf %s "$HOME"'
+    # Reuse the directory lookup so choosing an agent costs no extra SSH round trip.
+    if show_apps:
+        cmd += ('; printf "\\n"; PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"; '
+                'for app in agy codex claude opencode dsh; do '
+                'if command -v "$app" >/dev/null 2>&1; then echo "$app"; fi; done')
     target = run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                   '--', ssh_target, cmd], timeout=20)
+    target, _, apps = target.partition('\n')
     if not target.startswith('/') or '\n' in target or '\r' in target:
         raise RuntimeError('Could not determine the remote target folder.')
-    return target
+    return target, set(apps.splitlines())
 
 
 def read_host_metrics(label, is_local):
@@ -160,8 +171,10 @@ def machine_rank(m, is_local, wakeable):
     st = m.get('status')
     lbl = m['label'].lower()
     is_wakeable = lbl in wakeable
-    if st is None:
-        return (1 if is_wakeable else 2, 2, 0.5)
+    if is_wakeable and (not st or not m.get('enabled', True)):
+        return (3, 0, 0.0)
+    if not st:
+        return (2, 2, 0.5)
 
     mem_free = float(st.get('mem_free', 50.0))
     mem_pressure = int(st.get('mem_pressure', 0))
@@ -179,16 +192,15 @@ def machine_rank(m, is_local, wakeable):
 
 def format_metrics(m, wakeable):
     st = m.get('status')
+    if m['label'].lower() in wakeable and (not st or not m.get('enabled', True)):
+        if not wakeable[m['label'].lower()]:
+            return 'on demand'
+        return 'enable on open' if st else 'wake on open'
     if not st:
-        if m['label'].lower() in wakeable:
-            return 'sleeping · enter to wake'
         return ''
     cpu = int(round(float(st.get('cpu', 0.0)) * 100))
     mem = int(round(float(st.get('mem_free', 0.0))))
-    parts = [f'{cpu:2d}% cpu', f'{mem:2d}% free']
-    if st.get('busy_app'):
-        parts.append(str(st['busy_app']))
-    return ' · '.join(parts)
+    return f'{cpu:2d}% cpu  {mem:2d}% free'
 
 
 def short(path, limit=44):
@@ -200,21 +212,51 @@ def short(path, limit=44):
         if len(path) <= limit:
             break
         path = '…/' + '/'.join(parts[-keep:])
-    return path
+    return path if len(path) <= limit else '…' + path[-(limit - 1):]
 
 
-def pick(lines, header, prompt='New shell on › '):
+@lru_cache(maxsize=1)
+def supports_gutter():
+    # Older fzf versions do not have a separate gutter beside unselected rows.
+    return '--gutter=' in run(['fzf', '--help'])
+
+
+def pick(lines, header, prompt, choose_app=False):
+    """Return (selected row, request app list). Esc never creates a workspace."""
+    if not shutil.which('fzf'):
+        print(header.splitlines()[0])
+        for index, row in enumerate(lines, 1):
+            print(f'  {index}  {row}')
+        try:
+            hint = ' · add a for agents' if choose_app else ''
+            value = input(f'{prompt} [1{hint} · q cancel] ').strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return None, False
+        apps = choose_app and value.endswith('a')
+        number = value[:-1] if apps else value
+        number = number or '1'
+        if number.isdecimal() and 1 <= int(number) <= len(lines):
+            return lines[int(number)-1], apps
+        return None, False
+
+    options = ['--gutter= '] if supports_gutter() else []
     result = subprocess.run(
-        ['fzf', '--layout=reverse', '--no-info', '--no-sort', '--cycle',
+        ['fzf', *options, '--layout=reverse', '--no-info', '--no-sort', '--cycle',
          '--prompt=' + prompt, '--header=' + header, '--header-first',
-         '--pointer=▌', '--marker=', '--no-scrollbar',
-         '--color=prompt:4:bold,header:8,pointer:4,hl:4,hl+:4:bold,bg+:-1,fg+:15:bold'],
+         '--pointer=▏', '--marker=', '--no-scrollbar',
+         '--color=bg:#000000,fg:#ededec,prompt:#d4d4d8:bold,header:#94949c,'
+         'pointer:#ededec,hl:#7cc68d,hl+:#7cc68d:bold,bg+:#1e1e26,fg+:#ededec:bold']
+        + (['--expect=tab'] if choose_app else []),
         input='\n'.join(lines) + '\n', text=True, stdout=subprocess.PIPE)
-    if result.returncode != 0:
-        if result.returncode in (1, 130):
-            return None
+    if result.returncode in (1, 130):
+        return None, False
+    if result.returncode:
         raise RuntimeError('Could not open the chooser.')
-    return result.stdout.rstrip('\n')
+    output = result.stdout.rstrip('\n')
+    if choose_app:
+        key, _, output = output.partition('\n')
+        return output, key == 'tab'
+    return output, False
 
 
 def _is_restricted_cwd(cwd_path):
@@ -256,23 +298,23 @@ def _has_cli(cmd):
     if shutil.which(cmd):
         return True
     for extra in (Path.home() / '.local/bin', Path.home() / '.opencode/bin'):
-        if (extra / cmd).is_file():
+        if (extra / cmd).is_file() and os.access(extra / cmd, os.X_OK):
             return True
     return False
 
 
-def harness_profiles(is_local, cwd_path):
+def harness_profiles(is_local, cwd_path, remote_apps):
     """Return selectable installed harness profiles for the target machine."""
     restricted = _is_restricted_cwd(cwd_path)
     candidates = [
-        ('shell', 'Shell', 'plain interactive shell', None, None, False),
-        ('agy', '✦  Antigravity', 'Google Gemini / Antigravity CLI', 'agy', None, False),
-        ('codex', '◇  Codex', 'OpenAI Codex CLI', 'codex', None, False),
-        ('claude', '◆  Claude Code', 'Anthropic Claude Code CLI', 'claude', None, False),
+        ('shell', '$  Shell', 'Interactive terminal', None, None, False),
+        ('agy', '✦  Antigravity', 'Google', 'agy', None, False),
+        ('codex', '◇  Codex', 'OpenAI', 'codex', None, False),
+        ('claude', '◆  Claude Code', 'Anthropic', 'claude', None, False),
         (
             'opencode-deepseek',
             '◉  OpenCode · DeepSeek Flash',
-            'OpenCode TUI on DeepSeek Flash',
+            'opencode',
             'opencode',
             ('deepseek', 'flash'),
             True,
@@ -282,36 +324,58 @@ def harness_profiles(is_local, cwd_path):
         candidates.append((
             'near-repl',
             '◈  NEAR · KVM REPL',
-            'near · isolated KVM microVM REPL',
+            'Isolated microVM',
             'near',
             ('near-vm', 'near·vm'),
             True,
         ))
     candidates.append(
-        ('dsh', '◉  DeepSeek CLI (dsh)', 'first-party DeepSeek Harness', 'dsh', ('deepseek', 'dsh'), True)
+        ('dsh', '◉  DeepSeek CLI (dsh)', 'DeepSeek', 'dsh', ('deepseek', 'dsh'), True)
     )
     items = []
     for key, label, desc, cmd, brand, needs_policy in candidates:
         if needs_policy and restricted:
             continue
-        if is_local and cmd and not _has_cli(cmd):
+        if cmd and not (_has_cli(cmd) if is_local else cmd in remote_apps):
             continue
         items.append((key, label, desc, cmd, brand))
     return items
 
 
-def pick_harness(is_local, machine_name, path):
-    profiles = harness_profiles(is_local, path)
+def pick_harness(is_local, machine_name, path, remote_apps):
+    profiles = harness_profiles(is_local, path, remote_apps)
     label_w = max(len(item[1]) for item in profiles)
+    width = shutil.get_terminal_size().columns
     rows = {}
     for item in profiles:
-        key, label, desc, _, _ = item
-        rows[f'{label:<{label_w}}   {desc}'] = item
-    header = f'{machine_name} · {short(path)}\nenter launch · esc plain shell'
-    choice = pick(list(rows), header, prompt='Harness › ')
-    if not choice or choice not in rows:
-        return None
-    return rows[choice]
+        title, detail = item[1:3]
+        if label_w + len(detail) + 5 > width:
+            detail = item[3] or 'Terminal'
+        row = f'{title:<{label_w}}   {detail}' if label_w + len(detail) + 5 <= width else title
+        rows[row] = item
+    dest = f'New session  ·  {machine_name}'
+    header = f'{dest}  ·  {short(path, max(8, width - len(dest) - 7))}\nenter open    esc cancel'
+    choice, _ = pick(list(rows), header, 'Open › ')
+    return rows.get(choice)
+
+
+def pick_machine(machines, local, wakeable, here_cwd):
+    if len(machines) == 1:
+        return local, True
+    cols = shutil.get_terminal_size().columns
+    width = max(len(m['name']) for m in machines)
+    lines = []
+    for m in machines:
+        kind = 'local' if m is local else 'ssh'
+        metrics = format_metrics(m, wakeable)
+        row = f'{m["icon"]}  {m["name"]:<{width}}  {kind:<5}'
+        if len(row) + len(metrics) + 5 > cols and '% cpu' in metrics:
+            metrics = metrics.split('cpu')[0] + 'cpu'
+        lines.append(f'{row}   {metrics}'.rstrip())
+    keys = 'enter shell   tab agents   esc cancel' if cols >= 40 else 'enter shell   tab agents'
+    header = f'New session  ·  {short(here_cwd, max(8, cols - 20))}\n{keys}'
+    choice, apps = pick(lines, header, 'Machine › ', choose_app=True)
+    return (machines[lines.index(choice)], apps) if choice in lines else (None, False)
 
 
 def main():
@@ -336,39 +400,25 @@ def main():
         here_cwd = str(Path.home())
     repo_name = detect_repo_name(here_cwd)
 
-    name_width = max((len(m['name']) for m in machines), default=6)
-    offload_peers = [m['name'] for m in machines if m is not local and m.get('status') is not None]
-    rows = {}
-    for m in machines:
-        metrics = format_metrics(m, wakeable)
-        tag = ''
-        if m is local:
-            tag = f'(this machine · offloads → {", ".join(offload_peers)})' if offload_peers else '(this machine)'
-        parts = [f'{m["icon"]}  {m["name"]:<{name_width}}']
-        if metrics:
-            parts.append(metrics)
-        if tag:
-            parts.append(tag)
-        rows['   '.join(parts)] = m
-
-    remote_hint = f'~/{DEV_ROOT}/{repo_name}' if repo_name else 'home folder'
-    others = f' · {remote_hint} on remote' if len(machines) > 1 else ''
-    header = (f'Opens a shell in {short(here_cwd)}{others}\n'
-              'enter open · esc cancel')
-    choice = pick(list(rows), header)
-    if not choice or choice not in rows:
+    machine, show_apps = pick_machine(machines, local, wakeable, here_cwd)
+    if machine is None:
         return
-    machine = rows[choice]
 
     remote = bool(machine.get('id'))
     lbl = machine['label'].lower()
     if remote and lbl in wakeable and (machine.get('status') is None or not machine.get('enabled', True)):
         cmd = wakeable.get(lbl)
         if cmd:
+            print(f'Waking {machine["name"]}…', flush=True)
             subprocess.run(cmd, check=True)
-    path = (here_cwd if machine is local
-            else (remote_target_dir(machine, repo_name) if remote else str(Path.home())))
-    harness = pick_harness(machine is local, machine['name'], path)
+        elif not machine.get('enabled', True):
+            raise RuntimeError('This machine is disabled and has no wake command.')
+    path, remote_apps = remote_target(machine, repo_name, show_apps) if remote else (here_cwd, set())
+    harness = None
+    if show_apps:
+        harness = pick_harness(machine is local, machine['name'], path, remote_apps)
+        if harness is None:
+            return
     command = [H] + (['--machine', machine['id']] if remote else [])
     created = json.loads(run(command + ['workspace', 'create', '--cwd', path, '--focus']))
     workspace_id = created['result']['workspace']['workspace_id']

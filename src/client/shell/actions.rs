@@ -20,6 +20,23 @@ impl ClientShellState {
                 self.persist_chrome_preferences(outcome);
             }
             crate::input::KeybindMatch::Action(action) => {
+                if self.focused_pane_hidden_by_desk()
+                    && self.popup_terminal_id.is_none()
+                    && !matches!(
+                        action,
+                        crate::input::KeybindAction::NewWorkspace
+                            | crate::input::KeybindAction::FocusAgent(_)
+                            | crate::input::KeybindAction::PreviousAgent
+                            | crate::input::KeybindAction::NextAgent
+                            | crate::input::KeybindAction::OpenNavigator
+                            | crate::input::KeybindAction::Help
+                            | crate::input::KeybindAction::Settings
+                            | crate::input::KeybindAction::ReloadConfig
+                            | crate::input::KeybindAction::OpenNotificationTarget
+                    )
+                {
+                    return;
+                }
                 if self.workspace_preview_action_blocked()
                     && matches!(
                         action,
@@ -81,6 +98,9 @@ impl ClientShellState {
                     return;
                 }
                 if action == crate::input::KeybindAction::NewWorkspace {
+                    if self.config.agent_first_sidebar {
+                        self.arm_direct_session_launch();
+                    }
                     if self.config.prompt_new_workspace_name {
                         self.open_new_workspace_overlay();
                     } else {
@@ -179,6 +199,13 @@ impl ClientShellState {
                 outcome.actions.push(ClientShellAction::Keybind(action));
             }
             crate::input::KeybindMatch::Command(command) => {
+                if self.focused_pane_hidden_by_desk()
+                    && self.popup_terminal_id.is_none()
+                    && !super::session_launcher::is_launcher_command(&command)
+                    && !super::session_launcher::is_telemetry_command(&command)
+                {
+                    return;
+                }
                 let action = command.action.into();
                 let resolved_labels = command.bindings.labels();
                 let command_id = self.snapshot.as_deref().and_then(|snapshot| {
@@ -250,9 +277,7 @@ impl ClientShellState {
                 };
                 if action == crate::protocol::ClientShellCommandAction::Popup {
                     if self.config.agent_first_sidebar
-                        && (command.command.contains("herdr-launch")
-                            || command.command.contains("nucleon-launch")
-                            || command.command.contains("nucleonic-launch"))
+                        && super::session_launcher::is_launcher_command(&command)
                     {
                         self.arm_session_launch();
                     }
@@ -624,7 +649,61 @@ impl ClientShellState {
             }
         }
         match pending.kind {
-            PendingEndpointKind::Generic => {}
+            PendingEndpointKind::Generic => {
+                if self.config.agent_first_sidebar {
+                    let active_ep = self.active_endpoint_id.clone();
+                    let mut outcome = ClientShellInput::default();
+                    match &result {
+                        Ok(crate::api::schema::ResponseResult::WorkspaceCreated {
+                            root_pane,
+                            ..
+                        }) => {
+                            let desk_id = self
+                                .take_pending_launch_desk()
+                                .unwrap_or_else(|| self.triage.active_desk_id().to_owned());
+                            self.assign_pane_to_desk(
+                                &active_ep,
+                                &root_pane.pane_id,
+                                &desk_id,
+                                &mut outcome,
+                            );
+                        }
+                        Ok(crate::api::schema::ResponseResult::TabCreated {
+                            root_pane, ..
+                        }) => {
+                            let desk_id = self.triage.active_desk_id().to_owned();
+                            self.assign_pane_to_desk(
+                                &active_ep,
+                                &root_pane.pane_id,
+                                &desk_id,
+                                &mut outcome,
+                            );
+                        }
+                        Ok(crate::api::schema::ResponseResult::PaneInfo { pane })
+                            if pending.method_name == "pane.split" =>
+                        {
+                            let desk_id = self
+                                .desk_for_workspace_or_tab(
+                                    &active_ep,
+                                    Some(&pane.workspace_id),
+                                    Some(&pane.tab_id),
+                                    None,
+                                )
+                                .unwrap_or_else(|| self.triage.active_desk_id().to_owned());
+                            self.assign_pane_to_desk(
+                                &active_ep,
+                                &pane.pane_id,
+                                &desk_id,
+                                &mut outcome,
+                            );
+                        }
+                        _ => {}
+                    }
+                    if !outcome.actions.is_empty() {
+                        return (true, outcome.actions);
+                    }
+                }
+            }
             PendingEndpointKind::PaneLinkResolve { .. } => unreachable!("handled above"),
             PendingEndpointKind::ProductAnnouncementDismiss { version, id } => {
                 return match result {
@@ -954,6 +1033,18 @@ impl ClientShellState {
         };
 
         match action {
+            KeybindAction::FocusAgent(index) if self.config.agent_first_sidebar => {
+                let targets = super::aggregate_navigation::online_agent_targets_triaged(
+                    &self.endpoints,
+                    &self.active_endpoint_id,
+                    self.config.agent_panel_sort,
+                    &self.triage,
+                    true,
+                );
+                Some(Method::PaneFocus(PaneTarget {
+                    pane_id: targets.get(index)?.pane_id.clone(),
+                }))
+            }
             KeybindAction::FocusAgent(index) => {
                 let agents = super::agent_sidebar::ordered_agent_pane_ids(
                     snapshot,
@@ -962,6 +1053,58 @@ impl ClientShellState {
                 Some(Method::PaneFocus(PaneTarget {
                     pane_id: agents.get(index)?.clone(),
                 }))
+            }
+            KeybindAction::PreviousAgent | KeybindAction::NextAgent
+                if self.config.agent_first_sidebar =>
+            {
+                let targets = super::aggregate_navigation::online_agent_targets_triaged(
+                    &self.endpoints,
+                    &self.active_endpoint_id,
+                    self.config.agent_panel_sort,
+                    &self.triage,
+                    true,
+                );
+                if targets.is_empty() {
+                    return None;
+                }
+                let focused = self
+                    .snapshot
+                    .as_deref()
+                    .and_then(|snapshot| snapshot.focused_pane_id.as_deref())
+                    .map(|pane| super::tab_sessions::lead_pane_id(snapshot, pane, true));
+                let current = targets.iter().position(|target| {
+                    target.endpoint_id == self.active_endpoint_id
+                        && Some(target.pane_id.as_str()) == focused.as_deref()
+                });
+                let next = match (current, action) {
+                    (Some(current), KeybindAction::PreviousAgent) => {
+                        (current + targets.len() - 1) % targets.len()
+                    }
+                    (Some(current), KeybindAction::NextAgent) => (current + 1) % targets.len(),
+                    (None, KeybindAction::PreviousAgent) => targets.len() - 1,
+                    (None, KeybindAction::NextAgent) => 0,
+                    _ => unreachable!("relative agent action"),
+                };
+                let pane_id = targets[next].pane_id.clone();
+                let order = targets
+                    .iter()
+                    .map(|target| (target.endpoint_id.clone(), target.pane_id.clone()))
+                    .collect();
+                self.triage.touch_nav_order_freeze(order);
+                if !self
+                    .hits
+                    .agents
+                    .iter()
+                    .any(|(_, visible_pane_id)| visible_pane_id == &pane_id)
+                    && !self
+                        .hits
+                        .endpoint_agents
+                        .iter()
+                        .any(|(_, _, visible_pane_id)| visible_pane_id == &pane_id)
+                {
+                    self.agent_scroll = next.min(self.hits.agent_max_scroll);
+                }
+                Some(Method::PaneFocus(PaneTarget { pane_id }))
             }
             KeybindAction::PreviousAgent | KeybindAction::NextAgent => {
                 let agents = super::agent_sidebar::ordered_agent_pane_ids(

@@ -1,4 +1,4 @@
-use super::render::{ShellRenderState, display_width, put_right_text, put_text};
+use super::render::{display_width, put_right_text, put_text, ShellRenderState};
 use super::*;
 
 fn collapsed_groups_for_endpoint<'a>(
@@ -253,8 +253,31 @@ fn render_agent_first_collapsed(
 ) {
     let palette = &config.palette;
     super::render::render_sidebar_background(buffer, area, palette);
-    let content = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+    let outer = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+    if outer.is_empty() {
+        return;
+    }
+    let desk_area = Rect::new(outer.x, outer.y, outer.width, 1);
+    let hovered_desk = state
+        .hovered_desk
+        .as_deref()
+        .is_some_and(|id| id == state.triage.active_desk_id());
+    super::desks::render_collapsed_desk_indicator(
+        buffer,
+        desk_area,
+        config,
+        state.triage,
+        hovered_desk,
+        hits,
+    );
+    let content = Rect::new(
+        outer.x,
+        outer.y.saturating_add(1),
+        outer.width,
+        outer.height.saturating_sub(1),
+    );
     if content.is_empty() {
+        hits.sidebar_toggle = Rect::default();
         return;
     }
 
@@ -461,6 +484,19 @@ pub(super) fn render_expanded(
         Some(hits),
         palette,
     );
+    let detail_area = if config.agent_first_sidebar {
+        super::desks::render_desk_strip_and_remainder(
+            buffer,
+            detail_area,
+            config,
+            state.triage,
+            state.hovered_desk,
+            state.hovered_new_desk,
+            hits,
+        )
+    } else {
+        detail_area
+    };
     hits.sidebar_section_divider = crate::ui::sidebar_section_divider_rect(
         area,
         state.sidebar_section_split,
@@ -1081,7 +1117,8 @@ fn render_machine_summaries(
         } else if offline {
             (status_text.to_owned(), Style::default().fg(color), 0)
         } else {
-            let (detail, red_prefix) = session_summary(endpoint, active, usize::from(avail));
+            let (detail, red_prefix) =
+                session_summary(endpoint, active, usize::from(avail), state.triage);
             let style = if detail == "idle" {
                 Style::default().fg(palette.surface1)
             } else {
@@ -1122,103 +1159,65 @@ fn render_machine_summaries(
         });
     }
 
+    render_session_footer(buffer, area, config, hits);
+}
+
+pub(in crate::client::shell) fn render_session_footer(
+    buffer: &mut Buffer,
+    area: Rect,
+    config: &ClientShellConfig,
+    hits: &mut ShellHitMap,
+) {
+    let palette = &config.palette;
     let footer_y = area.bottom().saturating_sub(1);
     if config.mouse_capture && area.height > 0 {
-        let label = "  + new";
-        let hint = if cfg!(target_os = "macos") {
-            "  \u{2318}N"
-        } else {
-            "  \u{2325}N"
-        };
-        let btn_w = (display_width(label).saturating_add(display_width(hint))).min(area.width);
-        hits.new_workspace = Rect::new(area.x, footer_y, btn_w, 1);
-        put_text(
-            buffer,
-            area.x,
-            footer_y,
-            area.width,
-            label,
-            Style::default().fg(palette.overlay0),
-        );
-        let hint_x = area.x.saturating_add(display_width(label));
-        if hint_x < area.right() {
-            put_text(
-                buffer,
-                hint_x,
-                footer_y,
-                area.right().saturating_sub(hint_x),
-                hint,
-                Style::default().fg(palette.surface_dim),
-            );
+        // Keep the creation and help controls present before adding optional key hints.
+        let right = area.right().saturating_sub(3).max(area.x);
+        let width = right - area.x;
+        let text = Style::default().fg(palette.subtext0);
+        let key = Style::default().fg(palette.overlay0);
+        if width >= 4 {
+            hits.global_launcher = Rect::new(right - 4, footer_y, 4, 1);
+            put_text(buffer, right - 4, footer_y, 4, "menu", text);
         }
-        let footer_area = Rect {
-            width: area.width.saturating_sub(3),
-            ..area
-        };
-        let menu_width = 5u16.min(footer_area.width);
-        let menu_left = footer_area.right().saturating_sub(menu_width);
-        // Subtle `?` cheatsheet trigger right beside `menu` for 1-click access to all shortcuts & commands.
-        let help_left = menu_left.saturating_sub(3);
-        let ask_start = area.x.saturating_add(btn_w).saturating_add(2);
-        let show_help = help_left > ask_start.saturating_add(6);
-        let right_bound = if show_help { help_left } else { menu_left };
-        let avail = right_bound.saturating_sub(ask_start).saturating_sub(1);
-        let (ask_text, ask_hint) = if avail >= 10 {
-            ("✦ ask", " \u{2325}Q")
-        } else if avail >= 5 {
-            ("✦ ask", "")
-        } else {
-            ("", "")
-        };
-        if !ask_text.is_empty() {
-            let total_w = display_width(ask_text).saturating_add(display_width(ask_hint));
-            hits.quick_ask_button = Rect::new(ask_start, footer_y, total_w, 1);
+        if width >= 9 {
+            hits.help_button = Rect::new(right - 7, footer_y, 2, 1);
+            put_text(buffer, right - 7, footer_y, 1, "?", text);
+        }
+        let mut x = area.x + 1;
+        let label = if width >= 19 { "+ session" } else { "+" };
+        if width >= 11 {
+            let w = display_width(label);
+            hits.new_workspace = Rect::new(x, footer_y, w, 1);
             put_text(
                 buffer,
-                ask_start,
+                x,
                 footer_y,
-                1,
-                "✦",
-                Style::default().fg(ratatui::style::Color::Rgb(242, 242, 240)),
+                w,
+                label,
+                Style::default().fg(palette.accent),
             );
-            put_text(
-                buffer,
-                ask_start.saturating_add(1),
-                footer_y,
-                display_width(ask_text).saturating_sub(1),
-                &ask_text[("✦".len())..],
-                Style::default().fg(palette.overlay0),
-            );
-            if !ask_hint.is_empty() {
-                put_text(
-                    buffer,
-                    ask_start.saturating_add(display_width(ask_text)),
-                    footer_y,
-                    display_width(ask_hint),
-                    ask_hint,
-                    Style::default().fg(palette.surface_dim),
-                );
+            x += w;
+        }
+        if width >= 34 {
+            if let Some(binding) = super::session_launcher::shortcut(&config.keybinds) {
+                let w = display_width(binding);
+                if w.saturating_add(29) <= width {
+                    put_text(buffer, x + 1, footer_y, w, binding, key);
+                    hits.new_workspace.width += w + 1;
+                    x += w + 1;
+                }
             }
         }
-        if show_help {
-            hits.help_button = Rect::new(help_left, footer_y, 2, 1);
-            put_text(
-                buffer,
-                help_left,
-                footer_y,
-                1,
-                "?",
-                Style::default().fg(palette.overlay0),
-            );
+        x += 3;
+        if x + 7 <= right.saturating_sub(7) {
+            hits.quick_ask_button = Rect::new(x, footer_y, 5, 1);
+            put_text(buffer, x, footer_y, 5, "✦ ask", text);
+            if x + 13 <= right.saturating_sub(7) {
+                hits.quick_ask_button.width += 6;
+                put_text(buffer, x + 6, footer_y, 5, "alt+q", key);
+            }
         }
-        hits.global_launcher = Rect::new(menu_left, footer_y, menu_width, 1);
-        put_right_text(
-            buffer,
-            footer_area,
-            footer_y,
-            "menu",
-            Style::default().fg(palette.overlay0),
-        );
     }
 }
 
@@ -1250,6 +1249,7 @@ fn session_summary(
     endpoint: &ClientShellEndpoint,
     active: bool,
     max_width: usize,
+    triage: &super::triage::TriageState,
 ) -> (String, usize) {
     use crate::api::schema::AgentStatus;
     let Some(snapshot) = endpoint.snapshot.as_deref() else {
@@ -1260,6 +1260,7 @@ fn session_summary(
         .agents
         .iter()
         .filter(|a| !super::tab_sessions::is_companion(snapshot, a, true))
+        .filter(|a| triage.matches_active_desk(&endpoint.endpoint_id, a))
         .filter(|a| {
             !super::session_launcher::is_hidden_shell(
                 snapshot,

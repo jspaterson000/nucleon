@@ -140,6 +140,8 @@ impl ClientShellState {
                 .filter(|(_, _, at)| at.elapsed() < std::time::Duration::from_millis(1500))
                 .map(|(ep, pane, _)| (ep, pane.as_str())),
             hovered_machine: self.hovered_machine.as_ref(),
+            hovered_desk: self.hovered_desk.as_deref(),
+            hovered_new_desk: self.hovered_new_desk,
             spinner_frame: self.spinner_frame,
         };
         if let Some(snapshot) = local_snapshot {
@@ -196,8 +198,7 @@ impl ClientShellState {
             None,
             self.endpoint_error.as_deref(),
             false,
-            &self.config.keybinds,
-            &self.config.palette,
+            &self.config,
         );
         if let Some(notice) = &self.visible_endpoint_notice {
             self.hits.notification_toast = endpoint_notices::render_notice(
@@ -322,9 +323,34 @@ impl ClientShellState {
                     .filter(|(_, _, at)| at.elapsed() < std::time::Duration::from_millis(1500))
                     .map(|(ep, pane, _)| (ep, pane.as_str())),
                 hovered_machine: self.hovered_machine.as_ref(),
+                hovered_desk: self.hovered_desk.as_deref(),
+                hovered_new_desk: self.hovered_new_desk,
                 spinner_frame: self.spinner_frame,
             },
         );
+        let hidden_desk = self.focused_pane_hidden_by_desk();
+        if hidden_desk {
+            super::desks::render_empty_desk_canvas(
+                &mut buffer,
+                layout.pane_surface,
+                &self.config,
+                &self.triage,
+                self.active_desk_has_sessions(),
+            );
+            if !layout.tab_bar.is_empty() {
+                let clear_style = Style::default().bg(self.config.palette.panel_bg);
+                for y in layout.tab_bar.y..layout.tab_bar.bottom() {
+                    for x in layout.tab_bar.x..layout.tab_bar.right() {
+                        buffer[(x, y)].set_symbol(" ").set_style(clear_style);
+                    }
+                }
+            }
+            self.hits.tabs.clear();
+            self.hits.new_tab = Rect::default();
+            self.hits.tab_scroll_left = Rect::default();
+            self.hits.tab_scroll_right = Rect::default();
+            self.hits.new_pane = Rect::default();
+        }
         self.hits.panes = surface
             .panes
             .iter()
@@ -418,8 +444,7 @@ impl ClientShellState {
                 self.copy_mode.as_ref(),
                 self.endpoint_error.as_deref(),
                 snapshot.update_available.is_some(),
-                &self.config.keybinds,
-                &self.config.palette,
+                &self.config,
             )
         };
         if mode_bar == Some(layout.tab_bar) {
@@ -433,11 +458,19 @@ impl ClientShellState {
             let start = usize::from(bar.y) * usize::from(frame.width) + usize::from(bar.x);
             frame.cells[start..start + usize::from(bar.width)].to_vec()
         });
-        blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
-        restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
         let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
-        self.render_role_bar(&mut frame, layout.role_bar);
-        self.render_pane_role_tags(&mut frame, &mut occlusion);
+        if hidden_desk {
+            occlusion.cover(layout.pane_surface);
+            occlusion.cover(layout.role_bar);
+            frame.cursor = None;
+            self.hits.panes.clear();
+            self.hits.pane_splits.clear();
+        } else {
+            blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
+            restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
+            self.render_role_bar(&mut frame, layout.role_bar);
+            self.render_pane_role_tags(&mut frame, &mut occlusion);
+        }
         let has_selection = self
             .selection
             .as_ref()
@@ -762,8 +795,7 @@ impl ClientShellState {
         if let Some(overlay) = self.overlay.as_ref() {
             let mut composed = frame.to_ratatui_buffer()?;
             let cursor = if let ClientShellOverlay::ContextMenu(menu) = overlay {
-                let rendered =
-                    render::render_context_menu(&mut composed, menu, &self.config.palette)?;
+                let rendered = render::render_context_menu(&mut composed, menu, &self.config)?;
                 occlusion.cover(rendered.area);
                 self.hits.context_menu_rows = rendered.menu_rows;
                 None
@@ -773,8 +805,8 @@ impl ClientShellState {
                     self.hits.global_launcher,
                     menu,
                     snapshot,
-                    self.config.agent_first_sidebar,
-                    &self.config.palette,
+                    &self.config,
+                    !hidden_desk,
                 )?;
                 occlusion.cover(rendered.area);
                 self.hits.global_menu_rows = rendered.menu_rows;
@@ -786,8 +818,8 @@ impl ClientShellState {
                     snapshot,
                     &self.endpoints,
                     &self.active_endpoint_id,
-                    &self.config.keybinds,
-                    &self.config.palette,
+                    &self.triage,
+                    &self.config,
                 )?;
                 occlusion.cover(rendered.area);
                 self.hits.overlay_primary = rendered.primary;

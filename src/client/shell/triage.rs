@@ -75,6 +75,28 @@ impl ManualStatus {
     }
 }
 
+pub(super) const MAX_DESKS: usize = 9;
+pub(super) const DEFAULT_DESK_ID: &str = "main";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Desk {
+    pub(super) id: String,
+    pub(super) name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) last_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) last_pane_id: Option<String>,
+}
+
+fn default_desks() -> Vec<Desk> {
+    vec![Desk {
+        id: DEFAULT_DESK_ID.into(),
+        name: "Main".into(),
+        last_endpoint: None,
+        last_pane_id: None,
+    }]
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct TriageEntry {
     #[serde(default)]
@@ -101,6 +123,8 @@ pub(super) struct TriageEntry {
     /// flag-only entries of sessions that have gone (see `prune_stale`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) live_day: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) desk: Option<String>,
 }
 
 /// Flag-only entries of sessions not live for this many days are dropped.
@@ -120,6 +144,7 @@ impl TriageEntry {
             && self.status.is_none()
             && self.name.is_none()
             && self.note.is_none()
+            && self.desk.is_none()
     }
 
     fn is_default(&self) -> bool {
@@ -129,6 +154,7 @@ impl TriageEntry {
             && self.name.is_none()
             && self.note.is_none()
             && !self.seen
+            && self.desk.is_none()
     }
 }
 
@@ -176,12 +202,33 @@ impl RowState {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Debug)]
+enum DeskMutation {
+    Create(Desk),
+    Rename { id: String, name: String },
+    Delete(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct TriageState {
     #[serde(default)]
     pub(super) items: HashMap<String, TriageEntry>,
     #[serde(default)]
     pub(super) later_collapsed: bool,
+    #[serde(default = "default_desks")]
+    pub(super) desks: Vec<Desk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) active_desk_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub(super) next_desk_seq: u64,
+    #[serde(skip)]
+    pending_desk_ops: Vec<DeskMutation>,
+    #[serde(skip)]
+    last_created_desk_id: Option<String>,
     /// Finished panes in the tab you are looking at now: (endpoint, tab, key,
     /// fallback). A split tab can hold more than one. When you move to another
     /// tab, they are marked seen.
@@ -201,6 +248,56 @@ pub(super) struct TriageState {
     nav_order_freeze: Option<(Vec<(ClientEndpointId, String)>, Instant)>,
 }
 
+impl Default for TriageState {
+    fn default() -> Self {
+        Self {
+            items: HashMap::new(),
+            later_collapsed: false,
+            desks: default_desks(),
+            active_desk_id: None,
+            next_desk_seq: 0,
+            pending_desk_ops: Vec::new(),
+            last_created_desk_id: None,
+            viewing_done: Vec::new(),
+            last_status: HashMap::new(),
+            dismissed_done_seq: HashMap::new(),
+            seen_sort_hold: HashMap::new(),
+            nav_order_freeze: None,
+        }
+    }
+}
+
+fn is_invisible_or_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+fn sanitize_desk_text(raw: &str) -> String {
+    let cleaned = raw
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\r' | '\n' | '\t') {
+                ' '
+            } else if ch.is_control() || is_invisible_or_bidi(ch) {
+                '\0'
+            } else {
+                ch
+            }
+        })
+        .filter(|ch| *ch != '\0')
+        .collect::<String>();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let capped = collapsed.chars().take(20).collect::<String>();
+    capped.trim().to_owned()
+}
+
 impl TriageState {
     pub(super) fn load() -> Self {
         if cfg!(test) {
@@ -213,10 +310,282 @@ impl TriageState {
             return Self::default();
         };
         let mut state: Self = serde_json::from_str(&content).unwrap_or_default();
-        if state.prune_stale(today()) {
+        let desks_changed = state.ensure_desks_valid();
+        if state.prune_stale(today()) || desks_changed {
             state.save();
         }
         state
+    }
+
+    pub(super) fn ensure_desks_valid(&mut self) -> bool {
+        let before_desks = self.desks.clone();
+        let before_active = self.active_desk_id.clone();
+        let mut seen = std::collections::HashSet::<String>::new();
+        let mut cleaned = Vec::new();
+        for mut desk in std::mem::take(&mut self.desks) {
+            let id = desk.id.trim().to_owned();
+            if id.is_empty() || !seen.insert(id.clone()) {
+                continue;
+            }
+            desk.id = id;
+            let name = sanitize_desk_text(&desk.name);
+            if name.is_empty() {
+                desk.name = if desk.id == DEFAULT_DESK_ID {
+                    "Main".to_owned()
+                } else {
+                    format!("Desk {}", cleaned.len() + 1)
+                };
+            } else {
+                desk.name = name;
+            }
+            cleaned.push(desk);
+            if cleaned.len() >= MAX_DESKS {
+                break;
+            }
+        }
+        if cleaned.is_empty() {
+            cleaned = default_desks();
+        }
+        self.desks = cleaned;
+        let valid_active = self
+            .active_desk_id
+            .as_deref()
+            .is_some_and(|id| self.desks.iter().any(|desk| desk.id == id));
+        if !valid_active {
+            self.active_desk_id = None;
+        }
+        self.desks != before_desks || self.active_desk_id != before_active
+    }
+
+    pub(super) fn desks(&self) -> &[Desk] {
+        &self.desks
+    }
+
+    pub(super) fn default_desk_id(&self) -> &str {
+        self.desks
+            .first()
+            .map(|desk| desk.id.as_str())
+            .unwrap_or(DEFAULT_DESK_ID)
+    }
+
+    pub(super) fn active_desk_id(&self) -> &str {
+        self.active_desk_id
+            .as_deref()
+            .filter(|id| self.desks.iter().any(|desk| desk.id == *id))
+            .unwrap_or_else(|| self.default_desk_id())
+    }
+
+    pub(super) fn active_desk_index(&self) -> usize {
+        let active = self.active_desk_id();
+        self.desks
+            .iter()
+            .position(|desk| desk.id == active)
+            .unwrap_or(0)
+    }
+
+    pub(super) fn active_desk(&self) -> &Desk {
+        let index = self.active_desk_index();
+        self.desks
+            .get(index)
+            .or_else(|| self.desks.first())
+            .expect("TriageState always has a default desk")
+    }
+
+    pub(super) fn desk_for_agent(
+        &self,
+        endpoint_id: &ClientEndpointId,
+        agent: &ClientShellAgent,
+    ) -> &str {
+        let entry = self.resolve(endpoint_id, agent);
+        let candidate = entry
+            .desk
+            .as_deref()
+            .or_else(|| token_value(&agent.tokens, "triage_desk"))
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(id) = candidate {
+            if let Some(desk) = self.desks.iter().find(|desk| desk.id == id) {
+                return desk.id.as_str();
+            }
+        }
+        self.default_desk_id()
+    }
+
+    pub(super) fn matches_active_desk(
+        &self,
+        endpoint_id: &ClientEndpointId,
+        agent: &ClientShellAgent,
+    ) -> bool {
+        self.desk_for_agent(endpoint_id, agent) == self.active_desk_id()
+    }
+
+    pub(super) fn desk_for_tab(
+        &self,
+        endpoint_id: &ClientEndpointId,
+        snapshot: &ClientShellSnapshot,
+        pane_id: &str,
+        merge: bool,
+    ) -> &str {
+        let lead = super::tab_sessions::lead_pane_id(snapshot, pane_id, merge);
+        if let Some(agent) = snapshot.agents.iter().find(|agent| agent.pane_id == lead) {
+            return self.desk_for_agent(endpoint_id, agent);
+        }
+        self.default_desk_id()
+    }
+
+    pub(super) fn switch_desk_index(&mut self, index: usize) -> bool {
+        let Some(desk) = self.desks.get(index) else {
+            return false;
+        };
+        let id = desk.id.clone();
+        self.nav_order_freeze = None;
+        self.active_desk_id = Some(id);
+        self.save();
+        true
+    }
+
+    pub(super) fn switch_desk_id(&mut self, id: &str) -> bool {
+        let Some(index) = self.desks.iter().position(|desk| desk.id == id) else {
+            return false;
+        };
+        self.switch_desk_index(index)
+    }
+
+    pub(super) fn cycle_desk(&mut self, delta: isize) -> bool {
+        let len = self.desks.len();
+        if len <= 1 {
+            return false;
+        }
+        let current = self.active_desk_index() as isize;
+        let next = (current + delta).rem_euclid(len as isize) as usize;
+        self.switch_desk_index(next)
+    }
+
+    fn next_desk_number(&self) -> u64 {
+        let max_existing = self
+            .desks
+            .iter()
+            .filter_map(|desk| desk.id.strip_prefix("desk-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(1);
+        self.next_desk_seq
+            .max(max_existing.saturating_add(1))
+            .max((self.desks.len() as u64).saturating_add(1))
+    }
+
+    pub(super) fn create_desk(&mut self, raw_name: &str) -> Option<String> {
+        if self.desks.len() >= MAX_DESKS {
+            return None;
+        }
+        let mut name = sanitize_desk_text(raw_name);
+        if name.is_empty() {
+            name = format!("Desk {}", self.desks.len() + 1);
+        }
+        let mut number = self.next_desk_number();
+        let mut id = format!("desk-{number}");
+        while self.desks.iter().any(|desk| desk.id == id) {
+            number = number.saturating_add(1);
+            id = format!("desk-{number}");
+        }
+        self.next_desk_seq = number.saturating_add(1);
+        let desk = Desk {
+            id: id.clone(),
+            name,
+            last_endpoint: None,
+            last_pane_id: None,
+        };
+        self.desks.push(desk.clone());
+        self.pending_desk_ops.push(DeskMutation::Create(desk));
+        self.nav_order_freeze = None;
+        self.active_desk_id = Some(id.clone());
+        self.last_created_desk_id = Some(id);
+        self.save();
+        self.last_created_desk_id.take()
+    }
+
+    pub(super) fn rename_desk(&mut self, desk_id: &str, raw_name: &str) -> bool {
+        let name = sanitize_desk_text(raw_name);
+        if name.is_empty() {
+            return false;
+        }
+        let Some(desk) = self.desks.iter_mut().find(|desk| desk.id == desk_id) else {
+            return false;
+        };
+        desk.name = name.clone();
+        self.pending_desk_ops.push(DeskMutation::Rename {
+            id: desk_id.to_owned(),
+            name,
+        });
+        self.save();
+        true
+    }
+
+    pub(super) fn delete_desk(&mut self, desk_id: &str) -> bool {
+        if self.desks.len() <= 1 {
+            return false;
+        }
+        let Some(index) = self.desks.iter().position(|desk| desk.id == desk_id) else {
+            return false;
+        };
+        self.desks.remove(index);
+        let fallback_id = self.desks[0].id.clone();
+        for entry in self.items.values_mut() {
+            if entry.desk.as_deref() == Some(desk_id) {
+                entry.desk = None;
+            }
+        }
+        if self.active_desk_id.as_deref() == Some(desk_id) {
+            self.active_desk_id = Some(fallback_id);
+        }
+        self.nav_order_freeze = None;
+        self.pending_desk_ops
+            .push(DeskMutation::Delete(desk_id.to_owned()));
+        self.save();
+        true
+    }
+
+    pub(super) fn set_desk(&mut self, key: String, fallback: String, desk_id: &str) -> TriageEntry {
+        let mut entry = self
+            .items
+            .remove(&fallback)
+            .or_else(|| self.items.get(&key).cloned())
+            .unwrap_or_default();
+        // Record even explicit moves to the default desk so they immediately
+        // override a stale server `triage_desk` token (including offline hosts)
+        // until the server confirms the token has been cleared.
+        entry.desk = Some(desk_id.to_owned());
+        if entry.is_default() {
+            self.items.remove(&key);
+        } else {
+            self.items.insert(key, entry.clone());
+        }
+        self.save();
+        entry
+    }
+
+    pub(super) fn record_desk_focus(
+        &mut self,
+        desk_id: &str,
+        endpoint_id: &ClientEndpointId,
+        pane_id: &str,
+    ) {
+        if let Some(desk) = self.desks.iter_mut().find(|desk| desk.id == desk_id) {
+            desk.last_endpoint = Some(match endpoint_id {
+                ClientEndpointId::Local => "local".to_owned(),
+                ClientEndpointId::Ssh(id) => id.as_str().to_owned(),
+            });
+            desk.last_pane_id = Some(pane_id.to_owned());
+        }
+    }
+
+    pub(super) fn desk_last_focus(&self, desk_id: &str) -> Option<(ClientEndpointId, String)> {
+        let desk = self.desks.iter().find(|desk| desk.id == desk_id)?;
+        let endpoint = match desk.last_endpoint.as_deref()? {
+            "local" => ClientEndpointId::Local,
+            id => ClientEndpointId::Ssh(crate::client::endpoint::ProfileId::parse(id).ok()?),
+        };
+        let pane_id = desk.last_pane_id.as_deref().filter(|id| !id.is_empty())?;
+        Some((endpoint, pane_id.to_owned()))
     }
 
     /// Drop flag-only entries (a done or seen flag) of sessions that have not
@@ -245,20 +614,108 @@ impl TriageState {
         changed
     }
 
-    pub(super) fn save(&self) {
+    pub(super) fn merge_desks_with_disk(&mut self, mut disk: TriageState) -> TriageState {
+        disk.ensure_desks_valid();
+        let disk_seq = disk.next_desk_seq;
+        let mut merged = disk.desks;
+        let mut seq = self.next_desk_seq.max(disk_seq);
+        for op in self.pending_desk_ops.drain(..) {
+            match op {
+                DeskMutation::Create(mut desk) => {
+                    if merged.len() >= MAX_DESKS {
+                        if self.active_desk_id.as_deref() == Some(desk.id.as_str()) {
+                            self.active_desk_id = None;
+                        }
+                        self.last_created_desk_id = None;
+                        continue;
+                    }
+                    let id_below_disk_seq = desk
+                        .id
+                        .strip_prefix("desk-")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .is_some_and(|n| n < disk_seq);
+                    if merged.iter().any(|existing| existing.id == desk.id) || id_below_disk_seq {
+                        let old_id = desk.id.clone();
+                        let max_existing = merged
+                            .iter()
+                            .filter_map(|d| d.id.strip_prefix("desk-")?.parse::<u64>().ok())
+                            .max()
+                            .unwrap_or(1);
+                        let mut number = seq.max(max_existing.saturating_add(1));
+                        let mut new_id = format!("desk-{number}");
+                        while merged.iter().any(|d| d.id == new_id) {
+                            number = number.saturating_add(1);
+                            new_id = format!("desk-{number}");
+                        }
+                        seq = seq.max(number.saturating_add(1));
+                        desk.id = new_id.clone();
+                        if self.active_desk_id.as_deref() == Some(old_id.as_str()) {
+                            self.active_desk_id = Some(new_id);
+                        }
+                    }
+                    self.last_created_desk_id = Some(desk.id.clone());
+                    merged.push(desk);
+                }
+                DeskMutation::Rename { id, name } => {
+                    if let Some(existing) = merged.iter_mut().find(|desk| desk.id == id) {
+                        existing.name = name;
+                    }
+                }
+                DeskMutation::Delete(id) => {
+                    if merged.len() > 1 {
+                        merged.retain(|desk| desk.id != id);
+                    }
+                }
+            }
+        }
+        // Preserve per-desk last-focus memory from our in-memory desks when present.
+        for desk in &mut merged {
+            if let Some(local) = self.desks.iter().find(|d| d.id == desk.id) {
+                if local.last_pane_id.is_some() {
+                    desk.last_endpoint = local.last_endpoint.clone();
+                    desk.last_pane_id = local.last_pane_id.clone();
+                }
+            }
+        }
+        self.next_desk_seq = seq;
+        self.desks = merged;
+        self.ensure_desks_valid();
+        let mut to_write = self.clone();
+        to_write.next_desk_seq = seq;
+        to_write
+    }
+
+    pub(super) fn save(&mut self) {
         if cfg!(test) {
             return;
         }
         let Some(path) = state_path() else {
+            self.pending_desk_ops.clear();
             return;
         };
         let Some(parent) = path.parent() else {
+            self.pending_desk_ops.clear();
             return;
         };
         if std::fs::create_dir_all(parent).is_err() {
+            self.pending_desk_ops.clear();
             return;
         }
-        let Ok(bytes) = serde_json::to_vec_pretty(self) else {
+        // Merge by desk ID against disk so a second open client switching desks
+        // or saving lane/seen changes never erases another client's desks or
+        // rolls back `next_desk_seq`.
+        let to_write = if let Ok(existing) = std::fs::read_to_string(&path) {
+            if let Ok(disk) = serde_json::from_str::<TriageState>(&existing) {
+                self.merge_desks_with_disk(disk)
+            } else {
+                self.pending_desk_ops.clear();
+                self.clone()
+            }
+        } else {
+            self.pending_desk_ops.clear();
+            self.clone()
+        };
+        let Ok(bytes) = serde_json::to_vec_pretty(&to_write) else {
             return;
         };
         let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
@@ -401,12 +858,29 @@ impl TriageState {
             let fb = Self::fallback_key(endpoint_id, &agent.pane_id);
             let prev = self.last_status.insert(key.clone(), agent.agent_status);
             // Live today: at most one write per session per day.
+            // Also normalize explicit default-desk overrides once the server
+            // has confirmed `triage_desk` is absent.
+            let default_desk = self.default_desk_id().to_owned();
+            let server_has_desk = token_value(&agent.tokens, "triage_desk")
+                .is_some_and(|desk| !desk.trim().is_empty());
             for candidate in [&key, &fb] {
                 if let Some(entry) = self.items.get_mut(candidate) {
                     if entry.live_day != Some(day) {
                         entry.live_day = Some(day);
                         dirty = true;
                     }
+                    if !server_has_desk && entry.desk.as_deref() == Some(default_desk.as_str()) {
+                        entry.desk = None;
+                        dirty = true;
+                    }
+                }
+                if self
+                    .items
+                    .get(candidate)
+                    .is_some_and(TriageEntry::is_default)
+                {
+                    self.items.remove(candidate);
+                    dirty = true;
                 }
             }
 
@@ -506,7 +980,14 @@ impl TriageState {
             .get(&primary)
             .or_else(|| self.items.get(&fallback))
         {
-            return entry.clone();
+            let mut entry = entry.clone();
+            if entry.desk.is_none() {
+                entry.desk = token_value(&agent.tokens, "triage_desk")
+                    .map(str::trim)
+                    .filter(|desk| !desk.is_empty())
+                    .map(str::to_owned);
+            }
+            return entry;
         }
         let lane = token_value(&agent.tokens, "triage_lane")
             .and_then(AgentLane::parse)
@@ -520,6 +1001,10 @@ impl TriageState {
             .map(str::trim)
             .filter(|note| !note.is_empty())
             .map(str::to_owned);
+        let desk = token_value(&agent.tokens, "triage_desk")
+            .map(str::trim)
+            .filter(|desk| !desk.is_empty())
+            .map(str::to_owned);
         TriageEntry {
             lane,
             status,
@@ -528,6 +1013,7 @@ impl TriageState {
             note,
             seen: false,
             live_day: None,
+            desk,
         }
     }
 

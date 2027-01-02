@@ -280,10 +280,19 @@ impl ClientShellState {
                         if self.insert_overlay_text(&text) {
                             outcome.repaint = true;
                         } else if self.overlay.is_none() && self.mode == ClientShellMode::Terminal {
-                            self.push_focused_pane_event(
-                                ClientPaneInputEvent::TextCommit(text),
-                                &mut outcome,
-                            );
+                            if self.focused_pane_hidden_by_desk() {
+                                if !self.active_desk_has_sessions()
+                                    && matches!(text.as_str(), "n" | "\r" | "\n")
+                                {
+                                    self.new_session(&mut outcome);
+                                    outcome.repaint = true;
+                                }
+                            } else {
+                                self.push_focused_pane_event(
+                                    ClientPaneInputEvent::TextCommit(text),
+                                    &mut outcome,
+                                );
+                            }
                         }
                     }
                 }
@@ -315,7 +324,10 @@ impl ClientShellState {
                     } else if !self.popup_pending {
                         if self.insert_overlay_text(&text) {
                             outcome.repaint = true;
-                        } else if self.overlay.is_none() && self.mode == ClientShellMode::Terminal {
+                        } else if self.overlay.is_none()
+                            && self.mode == ClientShellMode::Terminal
+                            && !self.focused_pane_hidden_by_desk()
+                        {
                             self.push_focused_pane_event(
                                 ClientPaneInputEvent::Paste(text),
                                 &mut outcome,
@@ -557,7 +569,9 @@ impl ClientShellState {
         match plan {
             crate::input::RepeatPlan::Forwarded(target) => {
                 let pane_blocked_by_popup = matches!(&target, ClientInputTarget::Pane(_))
-                    && (self.popup_pending || self.popup_terminal_id.is_some());
+                    && (self.popup_pending
+                        || self.popup_terminal_id.is_some()
+                        || self.focused_pane_hidden_by_desk());
                 if !pane_blocked_by_popup {
                     self.push_pane_key(target, key, outcome);
                 }
@@ -727,6 +741,31 @@ impl ClientShellState {
                     self.record_binding(binding, outcome);
                     return None;
                 }
+                if self.config.agent_first_sidebar {
+                    if key.modifiers == KeyModifiers::CONTROL {
+                        if let KeyCode::Char(c @ '1'..='9') = key.code {
+                            let index = (c as u8 - b'1') as usize;
+                            self.switch_to_desk_index(index, outcome);
+                            outcome.repaint = true;
+                            return None;
+                        }
+                    }
+                    if key.modifiers == KeyModifiers::ALT {
+                        match key.code {
+                            KeyCode::Char('[') => {
+                                self.cycle_desk(-1, outcome);
+                                outcome.repaint = true;
+                                return None;
+                            }
+                            KeyCode::Char(']') => {
+                                self.cycle_desk(1, outcome);
+                                outcome.repaint = true;
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 // Quick-Ask instant modal: Option+Q / Alt+Q anywhere in terminal mode.
                 if key.modifiers == KeyModifiers::ALT
                     && matches!(key.code, KeyCode::Char('q' | 'Q'))
@@ -735,23 +774,22 @@ impl ClientShellState {
                     outcome.repaint = true;
                     return None;
                 }
+                let hidden_desk =
+                    self.focused_pane_hidden_by_desk() && self.popup_terminal_id.is_none();
                 // Split & Steer Harness Picker: Alt+Shift+S anywhere in terminal mode.
-                if (key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
-                    && matches!(key.code, KeyCode::Char('s' | 'S')))
-                    || (key.modifiers == KeyModifiers::ALT && key.code == KeyCode::Char('S'))
+                if !hidden_desk
+                    && ((key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
+                        && matches!(key.code, KeyCode::Char('s' | 'S')))
+                        || (key.modifiers == KeyModifiers::ALT && key.code == KeyCode::Char('S')))
                 {
-                    self.open_harness_picker(
-                        None,
-                        super::harness_picker::HarnessPlacement::SplitRight,
-                        super::harness_picker::HarnessPairMode::SteerSibling,
-                    );
+                    self.open_split_picker(None, true);
                     outcome.repaint = true;
                     return None;
                 }
                 // Direct single-chord triage & attention jumps for agent-first sidebar:
                 // Alt+j (Cmd+J) = next needs me / bounce back
                 // Alt+Shift+d/l/u (Cmd+Shift+D/L/U) = mark handled & advance, Later, Next
-                if self.config.agent_first_sidebar {
+                if self.config.agent_first_sidebar && !hidden_desk {
                     if key.modifiers == KeyModifiers::ALT && key.code == KeyCode::Char('j') {
                         self.jump_next_attention_or_bounce(outcome);
                         outcome.repaint = true;
@@ -763,6 +801,11 @@ impl ClientShellState {
                             || (key.modifiers == KeyModifiers::ALT
                                 && key.code == KeyCode::Char(upper))
                     };
+                    if alt_shifted('p', 'P') {
+                        self.open_split_picker(None, false);
+                        outcome.repaint = true;
+                        return None;
+                    }
                     if alt_shifted('d', 'D') {
                         self.mark_focused_agent_handled(outcome);
                         outcome.repaint = true;
@@ -784,12 +827,25 @@ impl ClientShellState {
                     outcome.repaint = true;
                     return None;
                 }
+                if hidden_desk {
+                    if !self.active_desk_has_sessions()
+                        && key.modifiers.is_empty()
+                        && matches!(key.code, KeyCode::Enter | KeyCode::Char('n'))
+                    {
+                        self.new_session(outcome);
+                        outcome.repaint = true;
+                    }
+                    return None;
+                }
                 self.focused_pane_id().map(ClientInputTarget::Pane)
             }
             ClientShellMode::Prefix => {
-                let return_mode = if self.copy_mode.as_ref().is_some_and(|copy_mode| {
-                    self.focused_pane_id().as_deref() == Some(copy_mode.pane_id.as_str())
-                }) {
+                let hidden_desk =
+                    self.focused_pane_hidden_by_desk() && self.popup_terminal_id.is_none();
+                let return_mode = if !hidden_desk
+                    && self.copy_mode.as_ref().is_some_and(|copy_mode| {
+                        self.focused_pane_id().as_deref() == Some(copy_mode.pane_id.as_str())
+                    }) {
                     ClientShellMode::Copy
                 } else {
                     ClientShellMode::Terminal
@@ -797,6 +853,9 @@ impl ClientShellState {
                 if self.config.keybinds.matches_prefix(key) {
                     self.mode = return_mode;
                     outcome.repaint = true;
+                    if hidden_desk {
+                        return None;
+                    }
                     return self.focused_pane_id().map(ClientInputTarget::Pane);
                 }
                 if key.code == KeyCode::Esc {
@@ -820,11 +879,9 @@ impl ClientShellState {
                 }
                 if key.code == KeyCode::Char('S') {
                     self.mode = return_mode;
-                    self.open_harness_picker(
-                        None,
-                        super::harness_picker::HarnessPlacement::SplitRight,
-                        super::harness_picker::HarnessPairMode::SteerSibling,
-                    );
+                    if !hidden_desk {
+                        self.open_split_picker(None, true);
+                    }
                     outcome.repaint = true;
                     return None;
                 }
@@ -832,28 +889,61 @@ impl ClientShellState {
                     match key.code {
                         KeyCode::Char('a') => {
                             self.mode = return_mode;
-                            self.mark_focused_agent_handled(outcome);
+                            if !hidden_desk {
+                                self.mark_focused_agent_handled(outcome);
+                            }
+                            outcome.repaint = true;
+                            return None;
+                        }
+                        KeyCode::Char('m') => {
+                            self.mode = return_mode;
+                            self.toggle_global_menu();
+                            outcome.repaint = true;
+                            return None;
+                        }
+                        KeyCode::Char('.') => {
+                            self.mode = return_mode;
+                            if !hidden_desk {
+                                if let Some(id) = self.focused_pane_id() {
+                                    let (x, y) = self
+                                        .hits
+                                        .panes
+                                        .iter()
+                                        .find(|hit| hit.pane_id == id)
+                                        .map_or((4, 4), |hit| (hit.rect.x + 1, hit.rect.y + 1));
+                                    self.open_pane_context_menu(id, x, y);
+                                }
+                            }
                             outcome.repaint = true;
                             return None;
                         }
                         KeyCode::Char('t') => {
                             self.mode = return_mode;
-                            self.open_focused_agent_triage_menu();
+                            if !hidden_desk {
+                                self.open_focused_agent_triage_menu();
+                            }
                             outcome.repaint = true;
                             return None;
                         }
                         KeyCode::Char('l') => {
                             self.mode = return_mode;
-                            self.toggle_focused_agent_lane(
-                                super::triage::AgentLane::Later,
-                                outcome,
-                            );
+                            if !hidden_desk {
+                                self.toggle_focused_agent_lane(
+                                    super::triage::AgentLane::Later,
+                                    outcome,
+                                );
+                            }
                             outcome.repaint = true;
                             return None;
                         }
                         KeyCode::Char('u') => {
                             self.mode = return_mode;
-                            self.toggle_focused_agent_lane(super::triage::AgentLane::Next, outcome);
+                            if !hidden_desk {
+                                self.toggle_focused_agent_lane(
+                                    super::triage::AgentLane::Next,
+                                    outcome,
+                                );
+                            }
                             outcome.repaint = true;
                             return None;
                         }
@@ -869,10 +959,21 @@ impl ClientShellState {
                 None
             }
             ClientShellMode::Resize => {
+                if self.focused_pane_hidden_by_desk() {
+                    self.mode = ClientShellMode::Terminal;
+                    outcome.repaint = true;
+                    return None;
+                }
                 self.route_resize_key(key, outcome);
                 None
             }
             ClientShellMode::Copy => {
+                if self.focused_pane_hidden_by_desk() {
+                    self.copy_mode = None;
+                    self.mode = ClientShellMode::Terminal;
+                    outcome.repaint = true;
+                    return None;
+                }
                 if self
                     .copy_mode
                     .as_ref()
@@ -1269,7 +1370,11 @@ impl ClientShellState {
                 terminal_id,
             ));
         }
-        if self.popup_pending || self.overlay.is_some() || self.mode != ClientShellMode::Terminal {
+        if self.popup_pending
+            || self.overlay.is_some()
+            || self.mode != ClientShellMode::Terminal
+            || self.focused_pane_hidden_by_desk()
+        {
             return None;
         }
         self.focused_pane_id()

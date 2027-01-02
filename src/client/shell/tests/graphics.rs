@@ -301,6 +301,7 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
             force_confirmation: false,
         }),
         ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            orchestration: false,
             target: ClientContextMenuTarget::Tab {
                 tab_id: "tab_1".into(),
                 workspace_id: "ws_1".into(),
@@ -331,15 +332,15 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
         let snapshot = state.snapshot.as_deref().unwrap();
         let rendered = match &overlay {
             ClientShellOverlay::ContextMenu(menu) => {
-                render::render_context_menu(&mut buffer, menu, &state.config.palette)
+                render::render_context_menu(&mut buffer, menu, &state.config)
             }
             ClientShellOverlay::GlobalMenu(menu) => render::render_global_menu(
                 &mut buffer,
                 state.hits.global_launcher,
                 menu,
                 snapshot,
-                state.config.agent_first_sidebar,
-                &state.config.palette,
+                &state.config,
+                true,
             ),
             _ => render::render_client_overlay(
                 &mut buffer,
@@ -347,8 +348,8 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
                 snapshot,
                 &state.endpoints,
                 &state.active_endpoint_id,
-                &state.config.keybinds,
-                &state.config.palette,
+                &state.triage,
+                &state.config,
             ),
         }
         .unwrap();

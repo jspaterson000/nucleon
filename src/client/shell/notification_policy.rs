@@ -83,6 +83,7 @@ impl ClientShellState {
         let Some(pane_id) = notification.event.pane_id else {
             return;
         };
+        self.switch_desk_for_pane(&notification.endpoint_id, &pane_id);
         if notification.endpoint_id == self.active_endpoint_id {
             self.push_endpoint_method(
                 crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget { pane_id }),
@@ -270,20 +271,43 @@ impl ClientShellState {
                 })
     }
 
+    fn switch_desk_for_pane(&mut self, endpoint_id: &ClientEndpointId, pane_id: &str) {
+        if !self.config.agent_first_sidebar {
+            return;
+        }
+        let target_desk = self
+            .endpoints
+            .iter()
+            .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
+            .and_then(|endpoint| endpoint.snapshot.as_deref())
+            .map(|snapshot| {
+                self.triage
+                    .desk_for_tab(endpoint_id, snapshot, pane_id, true)
+                    .to_owned()
+            });
+        if let Some(target_desk) = target_desk {
+            if target_desk != self.triage.active_desk_id() {
+                self.triage.switch_desk_id(&target_desk);
+            }
+        }
+    }
+
     pub(crate) fn activate_system_notification(
         &mut self,
         target: ClientSystemNotificationTarget,
     ) -> ClientShellInput {
         let focus = ClientEndpointFocusTarget::Notification {
-            pane_id: target.pane_id,
+            pane_id: target.pane_id.clone(),
             boot_id: target.boot_id,
         };
         let mut outcome = ClientShellInput::default();
         if self.notification_target_is_current(&target.endpoint_id, &focus) {
+            self.switch_desk_for_pane(&target.endpoint_id, &target.pane_id);
             outcome.actions.push(ClientShellAction::ActivateEndpoint {
                 endpoint_id: target.endpoint_id,
                 target: Some(focus),
             });
+            outcome.repaint = true;
         }
         outcome
     }
@@ -293,7 +317,7 @@ impl ClientShellState {
         endpoint_id: &ClientEndpointId,
         event: &SemanticNotification,
     ) -> bool {
-        if endpoint_id != &self.active_endpoint_id {
+        if endpoint_id != &self.active_endpoint_id || self.focused_pane_hidden_by_desk() {
             return false;
         }
         let Some(snapshot) = self

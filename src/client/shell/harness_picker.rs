@@ -1,7 +1,4 @@
-//! Floating Harness Picker for Split-Screen Sibling Steering and Multi-Harness Orchestration.
-//!
-//! Triggered via `Alt+Shift+S`, `prefix+S`, pane right-click ("Split & launch harness…"),
-//! or agent right-click ("Split & steer…" / "Spawn worker…").
+//! New pane, split & steer and worker picker. Independent splits require no role assignment.
 use super::render::{display_width, put_text};
 use super::*;
 use ratatui::style::Color;
@@ -16,9 +13,9 @@ pub(super) enum HarnessPlacement {
 impl HarnessPlacement {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::SplitRight => "Split Right",
-            Self::SplitDown => "Split Down",
-            Self::NewWorkspace => "New Workspace",
+            Self::SplitRight => "Split right",
+            Self::SplitDown => "Split down",
+            Self::NewWorkspace => "New session",
         }
     }
 
@@ -75,7 +72,7 @@ pub(super) const HARNESS_CHOICES: &[HarnessChoice] = &[
         id: "agy",
         icon: "✦",
         label: "Antigravity",
-        detail: "agy · Google Gemini / Antigravity CLI",
+        detail: "Google · agy",
         command: "agy",
         brand: Some("agy"),
         model: None,
@@ -87,7 +84,7 @@ pub(super) const HARNESS_CHOICES: &[HarnessChoice] = &[
         id: "codex",
         icon: "◇",
         label: "Codex",
-        detail: "codex · OpenAI Codex CLI",
+        detail: "OpenAI · codex",
         command: "codex",
         brand: Some("codex"),
         model: None,
@@ -99,7 +96,7 @@ pub(super) const HARNESS_CHOICES: &[HarnessChoice] = &[
         id: "opencode-deepseek",
         icon: "◉",
         label: "OpenCode · DeepSeek Flash",
-        detail: "opencode · DeepSeek Flash (policy-checked)",
+        detail: "opencode",
         command: "opencode",
         brand: Some("deepseek"),
         model: Some("flash"),
@@ -111,7 +108,7 @@ pub(super) const HARNESS_CHOICES: &[HarnessChoice] = &[
         id: "near-repl",
         icon: "◈",
         label: "NEAR · KVM REPL",
-        detail: "near · isolated KVM microVM REPL",
+        detail: "Isolated microVM · near",
         command: "near",
         brand: Some("near-vm"),
         model: Some("near·vm"),
@@ -123,7 +120,7 @@ pub(super) const HARNESS_CHOICES: &[HarnessChoice] = &[
         id: "dsh",
         icon: "◉",
         label: "DeepSeek CLI (dsh)",
-        detail: "dsh · first-party DeepSeek Harness CLI",
+        detail: "DeepSeek · dsh",
         command: "dsh",
         brand: Some("deepseek"),
         model: Some("dsh"),
@@ -135,7 +132,7 @@ pub(super) const HARNESS_CHOICES: &[HarnessChoice] = &[
         id: "claude",
         icon: "◆",
         label: "Claude Code",
-        detail: "claude · Anthropic Claude Code CLI",
+        detail: "Anthropic · claude",
         command: "claude",
         brand: Some("claude"),
         model: None,
@@ -146,8 +143,8 @@ pub(super) const HARNESS_CHOICES: &[HarnessChoice] = &[
     HarnessChoice {
         id: "shell",
         icon: "$",
-        label: "Plain Shell",
-        detail: "Interactive shell with sibling env injected",
+        label: "Shell",
+        detail: "Interactive terminal",
         command: "",
         brand: None,
         model: None,
@@ -244,19 +241,36 @@ fn build_launch_shell_command(launch: &PendingHarnessLaunch) -> String {
 }
 
 impl ClientShellState {
+    pub(super) fn open_split_picker(&mut self, pane: Option<String>, steer: bool) {
+        self.open_harness_picker(
+            pane,
+            HarnessPlacement::SplitRight,
+            if steer {
+                HarnessPairMode::SteerSibling
+            } else {
+                HarnessPairMode::Independent
+            },
+        );
+    }
+
     pub(super) fn open_harness_picker(
         &mut self,
         pane_id: Option<String>,
         placement: HarnessPlacement,
         mode: HarnessPairMode,
     ) {
+        if pane_id.is_none() && self.focused_pane_hidden_by_desk() {
+            return;
+        }
         let Some(snapshot) = self.snapshot.as_deref() else {
             return;
         };
         let Some(origin_pane_id) = pane_id.or_else(|| snapshot.focused_pane_id.clone()) else {
+            self.set_endpoint_error("Open a session before adding a pane");
             return;
         };
         let Some(pane) = snapshot.panes.iter().find(|p| p.pane_id == origin_pane_id) else {
+            self.set_endpoint_error("Select the session first to add a pane");
             return;
         };
         let origin_agent = snapshot
@@ -278,8 +292,13 @@ impl ClientShellState {
             if choice.hide_when_missing && !installed {
                 continue;
             }
-            choices.push(choice);
-            available.push(installed);
+            if mode == HarnessPairMode::Independent && choice.command.is_empty() {
+                choices.insert(0, choice);
+                available.insert(0, true);
+            } else {
+                choices.push(choice);
+                available.push(installed);
+            }
         }
         let selected = available.iter().position(|ok| *ok).unwrap_or(0);
         self.overlay = Some(ClientShellOverlay::HarnessPicker(
@@ -521,6 +540,11 @@ impl ClientShellState {
             .unwrap_or_default();
 
         let mut outcome = ClientShellInput::default();
+        let active_ep = self.active_endpoint_id.clone();
+        let origin_desk = self
+            .desk_for_workspace_or_tab(&active_ep, None, None, Some(&launch.origin_pane_id))
+            .unwrap_or_else(|| self.triage.active_desk_id().to_owned());
+        self.assign_pane_to_desk(&active_ep, &new_pane_id, &origin_desk, &mut outcome);
         let mut tokens = HashMap::new();
         if let Some(brand) = launch.choice.brand {
             tokens.insert("agent_brand".to_owned(), Some(brand.to_owned()));
@@ -730,14 +754,9 @@ pub(super) fn render_harness_picker_overlay(
     p: &Palette,
 ) -> Option<super::render::OverlayRender> {
     let screen = b.area;
-    let list_h = picker.choices.len() as u16;
-    let w = screen
-        .width
-        .saturating_sub(6)
-        .clamp(56, 84)
-        .min(screen.width);
-    let h = (list_h + 8).min(screen.height.saturating_sub(2));
-    if w < 30 || h < 10 {
+    let w = screen.width.min(66);
+    let h = (picker.choices.len() as u16 + 8).min(screen.height);
+    if w < 28 || h < 9 {
         return None;
     }
     let area = Rect::new(
@@ -746,120 +765,76 @@ pub(super) fn render_harness_picker_overlay(
         w,
         h,
     );
-    let bg = Style::default()
-        .bg(p.panel_bg)
-        .remove_modifier(Modifier::DIM);
-    let border = Style::default()
-        .fg(p.accent)
-        .bg(p.panel_bg)
-        .remove_modifier(Modifier::DIM);
-
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            b[(x, y)].set_symbol(" ").set_style(bg);
-        }
-    }
-    for x in area.x..area.right() {
-        b[(x, area.y)]
-            .set_symbol(if x == area.x {
-                "┌"
-            } else if x + 1 == area.right() {
-                "┐"
-            } else {
-                "─"
-            })
-            .set_style(border);
-        let by = area.bottom() - 1;
-        b[(x, by)]
-            .set_symbol(if x == area.x {
-                "└"
-            } else if x + 1 == area.right() {
-                "┘"
-            } else {
-                "─"
-            })
-            .set_style(border);
-    }
-    for y in area.y + 1..area.bottom() - 1 {
-        b[(area.x, y)].set_symbol("│").set_style(border);
-        b[(area.right() - 1, y)].set_symbol("│").set_style(border);
-    }
-
-    let inner = Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2);
-    let origin_desc = picker
-        .origin_agent
-        .as_deref()
-        .map(|a| format!("{} ({a})", picker.origin_pane_id))
-        .unwrap_or_else(|| picker.origin_pane_id.clone());
+    let inner = super::render::panel(b, area, p.overlay0, p.panel_bg)?;
+    let bg = Style::default().bg(p.panel_bg);
+    let title = if picker.placement == HarnessPlacement::NewWorkspace {
+        "New session"
+    } else {
+        "New pane"
+    };
+    let origin = picker.origin_agent.as_deref().unwrap_or("shell");
     put_text(
         b,
         inner.x + 1,
         inner.y,
-        inner.width.saturating_sub(5),
-        &format!("Launch Harness · beside {origin_desc}"),
+        inner.width - 5,
+        &format!("{title}  ·  {origin}  {}", picker.origin_pane_id),
         bg.fg(p.text).add_modifier(Modifier::BOLD),
     );
-    let close_rect = Rect::new(inner.right().saturating_sub(3), inner.y, 3, 1);
-    put_text(
-        b,
-        close_rect.x,
-        close_rect.y,
-        close_rect.width,
-        " × ",
-        Style::default().fg(p.overlay0).bg(p.panel_bg),
-    );
+    let close_rect = Rect::new(inner.right() - 3, inner.y, 3, 1);
+    put_text(b, close_rect.x, close_rect.y, 3, " × ", bg.fg(p.subtext0));
 
-    // Interactive toggle pills on line +2
-    let place_pill = format!(" {} ", picker.placement.label());
-    let place_w = display_width(&place_pill);
-    let place_rect = Rect::new(inner.x + 1, inner.y + 2, place_w, 1);
-    put_text(
-        b,
-        place_rect.x,
+    let place = format!(" {} ▾ ", picker.placement.label());
+    let mode = format!(" {} ▾ ", picker.mode.label());
+    let place_rect = Rect::new(
+        inner.x + 1,
+        inner.y + 1,
+        display_width(&place).min(inner.width / 2 - 1),
+        1,
+    );
+    let mode_rect = Rect::new(
+        place_rect.right() + 1,
         place_rect.y,
-        place_rect.width,
-        &place_pill,
-        Style::default()
-            .fg(p.text)
-            .bg(p.surface1)
-            .add_modifier(Modifier::BOLD),
+        display_width(&mode).min(inner.right() - place_rect.right() - 2),
+        1,
     );
-
-    let mode_pill = format!(" {} ", picker.mode.label());
-    let mode_w = display_width(&mode_pill);
-    let mode_rect = Rect::new(place_rect.right() + 2, inner.y + 2, mode_w, 1);
-    let mode_fg = match picker.mode {
-        HarnessPairMode::SteerSibling => p.green,
-        HarnessPairMode::OrchestratorWorker => Color::Rgb(92, 158, 255),
-        HarnessPairMode::Independent => p.overlay0,
+    for (rect, text) in [(place_rect, place), (mode_rect, mode)] {
+        put_text(
+            b,
+            rect.x,
+            rect.y,
+            rect.width,
+            &text,
+            bg.fg(p.accent).bg(p.surface0),
+        );
+    }
+    let description = match picker.mode {
+        HarnessPairMode::Independent => "Opens in the same folder. No agent controls the other.",
+        HarnessPairMode::SteerSibling => "The new agent can direct the current pane.",
+        HarnessPairMode::OrchestratorWorker => "The new worker reports to the current pane.",
     };
     put_text(
         b,
-        mode_rect.x,
-        mode_rect.y,
-        mode_rect.width,
-        &mode_pill,
-        Style::default()
-            .fg(mode_fg)
-            .bg(p.surface0)
-            .add_modifier(Modifier::BOLD),
+        inner.x + 1,
+        inner.y + 2,
+        inner.width - 2,
+        description,
+        bg.fg(p.subtext0),
     );
-
     put_text(
         b,
         inner.x,
         inner.y + 3,
         inner.width,
-        &"─".repeat(inner.width as usize),
+        &"─".repeat(inner.width.into()),
         bg.fg(p.surface1),
     );
 
     let mut row_hits = Vec::new();
-    for (idx, choice) in picker.choices.iter().enumerate() {
-        let ry = inner.y + 4 + idx as u16;
-        if ry >= inner.bottom().saturating_sub(2) {
-            break;
-        }
+    let visible = usize::from(inner.height - 6);
+    let start = (picker.selected + 1).saturating_sub(visible);
+    for (idx, choice) in picker.choices.iter().enumerate().skip(start).take(visible) {
+        let ry = inner.y + 4 + (idx - start) as u16;
         let row_rect = Rect::new(inner.x + 1, ry, inner.width.saturating_sub(2), 1);
         let active = idx == picker.selected;
         let installed = picker.available.get(idx).copied().unwrap_or(true);
@@ -887,13 +862,23 @@ pub(super) fn render_harness_picker_overlay(
         } else {
             Style::default().fg(name_fg).bg(row_bg)
         };
-        put_text(b, row_rect.x + 4, ry, 28, choice.label, name_style);
+        if active {
+            put_text(b, row_rect.x, ry, 1, "▏", bg.fg(p.accent).bg(row_bg));
+        }
+        put_text(
+            b,
+            row_rect.x + 4,
+            ry,
+            row_rect.width.saturating_sub(4).min(28),
+            choice.label,
+            name_style,
+        );
         let detail_x = row_rect.x + 33;
         if detail_x < row_rect.right() {
             let detail_text = if installed {
                 choice.detail.to_owned()
             } else {
-                format!("(not installed: {})", choice.command)
+                "Not installed".to_owned()
             };
             put_text(
                 b,
@@ -902,7 +887,7 @@ pub(super) fn render_harness_picker_overlay(
                 row_rect.right().saturating_sub(detail_x),
                 &detail_text,
                 Style::default()
-                    .fg(if installed { p.overlay0 } else { p.surface1 })
+                    .fg(if installed { p.subtext0 } else { p.overlay0 })
                     .bg(row_bg),
             );
         }
@@ -926,7 +911,11 @@ pub(super) fn render_harness_picker_overlay(
         inner.x + 1,
         footer_y,
         inner.width.saturating_sub(2),
-        "↵ launch · tab placement · space mode · esc cancel",
+        if inner.width >= 52 {
+            "enter open    tab layout    space mode    esc cancel"
+        } else {
+            "tab layout   space mode"
+        },
         bg.fg(p.overlay0),
     );
 
@@ -946,6 +935,7 @@ mod tests {
 
     #[test]
     fn harness_picker_blocks_restricted_provider_in_restricted_workspace() {
+        let _lock = super::super::quick_ask::POLICY_TEST_LOCK.lock().unwrap();
         let prev = std::env::var_os("NUCLEON_RESTRICTED_PATHS");
         std::env::set_var("NUCLEON_RESTRICTED_PATHS", "acme-corp");
         let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));

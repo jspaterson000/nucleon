@@ -15,15 +15,15 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Widget};
+use ratatui::Terminal;
 
 use crate::client::endpoint::{EndpointCatalog, SavedSshEndpoint};
 
@@ -623,6 +623,7 @@ impl SetupOptions {
         out.push_str("[[keys.command]]\n");
         out.push_str("key = [\"ctrl+n\", \"alt+n\"]\n");
         out.push_str("type = \"popup\"\n");
+        out.push_str("description = \"New session\"\n");
         out.push_str("command = \"$HOME/.local/bin/nucleon-launch\"\n");
         out.push_str("width = \"54%\"\n");
         out.push_str("height = \"44%\"\n\n");

@@ -53,6 +53,7 @@ Stock [Herdr](https://github.com/herdrdev/herdr) gives you a rock-solid, fast Ru
 ## Everything You Moved to a GUI For — Native in Your Terminal
 
 ### Inbox-Zero Triage & Complete Session Management
+- **Named Virtual Desks (`⌘1..9` / `Ctrl+1..9`, `⌥[ / ⌥]`)** — separate `Work` and `Personal` (up to 9 named desks) without closing a single background session. Switching to an empty desk hides other desks' panes behind a calm obsidian canvas and auto-assigns new sessions to the active desk.
 - **`Now / Next / Later` lanes** — keep urgent and active work right in front of you while parking low-priority threads into compact 1-line `Later` rows (`⌘⇧L` / `⌘⇧U`).
 - **Sticky `done` & `seen` states** — glancing at a finished agent no longer erases its green checkmark. Read the output, mark it handled (`⌘⇧D`), or let it settle cleanly into `seen` / `background`.
 - **Live `testing` detection & animated Braille spinners** — know at a glance whether an agent is thinking, actively running your test suite (amber `testing`), finished (`done`), or blocked (`needs me`).
@@ -143,14 +144,18 @@ cd nucleon
 | `Cmd+Shift+D` / `Alt+Shift+D` | Mark focused session handled & auto-advance |
 | `Cmd+Shift+L` / `Alt+Shift+L` | Move to / toggle `Later` lane |
 | `Cmd+Shift+U` / `Alt+Shift+U` | Move to / toggle `Next` lane |
-| `Cmd+1..9` / `Alt+1..9` | Direct jump to visible sidebar slot `1`–`9` |
+| `Cmd+1..9` / `Ctrl+1..9` | Switch between named Virtual Desks `1`–`9` (e.g. `Work`, `Personal`) |
+| `Option+[` / `Option+]` | Cycle previous / next Virtual Desk |
+| `Option+1..9` / `Alt+1..9` | Direct jump to visible sidebar slot `1`–`9` in the active desk |
 | `Option+↑/↓` | Walk triaged sessions smoothly across all machines |
 | `Cmd+K` / `Alt+K` | Fuzzy session navigator across all hosts |
 | `Cmd+\` or `Cmd+B` | Toggle 7-col Icon Dock Rail |
 | `Cmd+U` / `Alt+U` | Open fullscreen all-model Braille Telemetry (or click `usage`) |
 | `Option+Q` | Open instant Quick Ask floating modal |
+| `Option+Shift+P` | Open new independent pane (shell or agent) |
 | `Option+Shift+S` | Split & Steer a sibling worker pane (Orchestrator Mode) |
 | `Cmd+N` / `Alt+N` | Open repo / worktree / remote-host session launcher |
+| `Prefix+?` (or `?` footer) | Open searchable shortcuts & commands help |
 
 <details>
 <summary>Ghostty keybindings &amp; personal environment overrides</summary>
@@ -171,6 +176,15 @@ keybind = super+shift+l=esc:L
 keybind = super+shift+u=esc:U
 keybind = super+arrow_up=csi:1;3A
 keybind = super+arrow_down=csi:1;3B
+keybind = super+1=csi:49;5u
+keybind = super+2=csi:50;5u
+keybind = super+3=csi:51;5u
+keybind = super+4=csi:52;5u
+keybind = super+5=csi:53;5u
+keybind = super+6=csi:54;5u
+keybind = super+7=csi:55;5u
+keybind = super+8=csi:56;5u
+keybind = super+9=csi:57;5u
 ```
 
 Personal overrides live in `~/.config/nucleon/env` (never overwritten by `nucleon update`):
